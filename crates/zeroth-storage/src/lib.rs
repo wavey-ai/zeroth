@@ -185,6 +185,12 @@ pub mod migrations {
         sql: include_str!("../migrations/0017_service_clients.sql"),
     };
 
+    pub const SESSION_AND_CLIENT_LIFECYCLE: Migration = Migration {
+        version: 18,
+        name: "session_and_client_lifecycle",
+        sql: include_str!("../migrations/0018_session_and_client_lifecycle.sql"),
+    };
+
     pub const ALL: &[Migration] = &[
         INIT,
         PASSKEYS,
@@ -203,6 +209,7 @@ pub mod migrations {
         PROVISIONING,
         GOOGLE_DIRECTORY,
         SERVICE_CLIENTS,
+        SESSION_AND_CLIENT_LIFECYCLE,
     ];
 }
 
@@ -318,6 +325,11 @@ pub mod compatibility {
         name: "auth_policy_hash",
         definition: "TEXT",
     };
+    pub const SESSION_LAST_USED_AT: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_sessions",
+        name: "last_used_at",
+        definition: "INTEGER",
+    };
     pub const CLIENT_ALLOWED_EMAIL_DOMAINS: CompatibilityColumn = CompatibilityColumn {
         table: "zeroth_clients",
         name: "allowed_email_domains_json",
@@ -351,6 +363,76 @@ pub mod compatibility {
     pub const CLIENT_ENTERPRISE_PROVIDER: CompatibilityColumn = CompatibilityColumn {
         table: "zeroth_clients",
         name: "enterprise_provider",
+        definition: "TEXT",
+    };
+    pub const CLIENT_PREVIOUS_SECRET_HASH: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_clients",
+        name: "previous_secret_hash",
+        definition: "TEXT",
+    };
+    pub const CLIENT_PREVIOUS_SECRET_EXPIRES_AT: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_clients",
+        name: "previous_secret_expires_at",
+        definition: "INTEGER",
+    };
+    pub const LOCAL_CREDENTIAL_PASSWORD_SCHEME: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_local_credentials",
+        name: "password_scheme",
+        definition: "TEXT NOT NULL DEFAULT 'pbkdf2-sha256'",
+    };
+    pub const LOCAL_CREDENTIAL_PASSWORD_PARAMS: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_local_credentials",
+        name: "password_params_json",
+        definition: "TEXT NOT NULL DEFAULT '{}'",
+    };
+    pub const LOCAL_CREDENTIAL_PASSWORD_VERSION: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_local_credentials",
+        name: "password_version",
+        definition: "INTEGER NOT NULL DEFAULT 1",
+    };
+    pub const MAGIC_LINK_POLL_TOKEN_HASH: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_magic_links",
+        name: "poll_token_hash",
+        definition: "TEXT",
+    };
+    pub const MAGIC_LINK_CONSUMED_SESSION_ID: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_magic_links",
+        name: "consumed_session_id",
+        definition: "TEXT",
+    };
+    pub const USER_PASSKEY_USER_HANDLE: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_users",
+        name: "passkey_user_handle",
+        definition: "TEXT",
+    };
+    pub const PASSKEY_CREDENTIAL_USER_HANDLE: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_passkey_credentials",
+        name: "user_handle",
+        definition: "TEXT",
+    };
+    pub const PASSKEY_CREDENTIAL_PUBLIC_KEY_ALG: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_passkey_credentials",
+        name: "public_key_alg",
+        definition: "INTEGER NOT NULL DEFAULT -7",
+    };
+    pub const PASSKEY_CREDENTIAL_TRANSPORTS: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_passkey_credentials",
+        name: "transports_json",
+        definition: "TEXT NOT NULL DEFAULT '[]'",
+    };
+    pub const PASSKEY_CREDENTIAL_BACKUP_ELIGIBLE: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_passkey_credentials",
+        name: "backup_eligible",
+        definition: "INTEGER NOT NULL DEFAULT 0",
+    };
+    pub const PASSKEY_CREDENTIAL_BACKUP_STATE: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_passkey_credentials",
+        name: "backup_state",
+        definition: "INTEGER NOT NULL DEFAULT 0",
+    };
+    pub const PASSKEY_CHALLENGE_USER_HANDLE: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_passkey_challenges",
+        name: "user_handle",
         definition: "TEXT",
     };
 
@@ -411,15 +493,21 @@ pub mod compatibility {
     };
 
     pub const TABLES: &[&str] = &[
+        "zeroth_users",
         "zeroth_clients",
         "zeroth_auth_transactions",
         "zeroth_auth_codes",
         "zeroth_refresh_tokens",
         "zeroth_sessions",
+        "zeroth_local_credentials",
+        "zeroth_magic_links",
+        "zeroth_passkey_credentials",
+        "zeroth_passkey_challenges",
         "zeroth_audit_events",
     ];
 
     pub const ALL: &[CompatibilityColumn] = &[
+        USER_PASSKEY_USER_HANDLE,
         CLIENT_ALLOWED_EMAIL_DOMAINS,
         CLIENT_ISSUER_TOKEN_AUDIENCE,
         CLIENT_ISSUER_TOKEN_TTL_SECONDS,
@@ -427,6 +515,8 @@ pub mod compatibility {
         CLIENT_ACCOUNT_TENANT_ID,
         CLIENT_VISIBLE_LOGIN_METHODS,
         CLIENT_ENTERPRISE_PROVIDER,
+        CLIENT_PREVIOUS_SECRET_HASH,
+        CLIENT_PREVIOUS_SECRET_EXPIRES_AT,
         AUTH_TRANSACTION_PROVIDER_NONCE,
         AUTH_TRANSACTION_PROVIDER_POLICY_HASH,
         AUTH_TRANSACTION_PROVIDER_CODE_VERIFIER,
@@ -442,6 +532,18 @@ pub mod compatibility {
         REFRESH_TOKEN_AUTH_POLICY_HASH,
         SESSION_AUTH_PROVIDER,
         SESSION_AUTH_POLICY_HASH,
+        SESSION_LAST_USED_AT,
+        LOCAL_CREDENTIAL_PASSWORD_SCHEME,
+        LOCAL_CREDENTIAL_PASSWORD_PARAMS,
+        LOCAL_CREDENTIAL_PASSWORD_VERSION,
+        MAGIC_LINK_POLL_TOKEN_HASH,
+        MAGIC_LINK_CONSUMED_SESSION_ID,
+        PASSKEY_CREDENTIAL_USER_HANDLE,
+        PASSKEY_CREDENTIAL_PUBLIC_KEY_ALG,
+        PASSKEY_CREDENTIAL_TRANSPORTS,
+        PASSKEY_CREDENTIAL_BACKUP_ELIGIBLE,
+        PASSKEY_CREDENTIAL_BACKUP_STATE,
+        PASSKEY_CHALLENGE_USER_HANDLE,
         AUDIT_SCHEMA_VERSION,
         AUDIT_ORGANIZATION_ID,
         AUDIT_ACTOR_TYPE,

@@ -328,6 +328,7 @@ fn cross_client_sso_binds_target_session_without_extending_authentication() {
         client_id: Some("app-a".to_owned()),
         created_at: NOW - 100,
         expires_at: NOW + 600,
+        last_used_at: None,
         revoked_at: None,
         user_agent: None,
         ip_hash: None,

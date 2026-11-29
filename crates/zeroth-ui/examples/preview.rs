@@ -40,6 +40,8 @@ fn main() {
         current: true,
         created_at: Some("2026-06-04T10:00:00Z".to_owned()),
         expires_at: Some("2026-06-11T10:00:00Z".to_owned()),
+        last_used_at: Some("2026-06-04T10:30:00Z".to_owned()),
+        user_agent: Some("Safari / macOS".to_owned()),
     }];
     state.applications = vec![
         ApplicationUi {

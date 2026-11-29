@@ -736,11 +736,19 @@ pub fn verify_zeroth_token(
     Ok(claims)
 }
 
+const MAX_JWT_BYTES: usize = 16 * 1024;
+const JWT_CLOCK_SKEW_SECONDS: i64 = 60;
+
 fn verify_zeroth_signed_token<T: DeserializeOwned>(
     token: &str,
     jwks: &ZerothJwks,
-    _validation: &ZerothTokenValidation,
+    validation: &ZerothTokenValidation,
 ) -> Result<T, ZerothTokenError> {
+    if token.len() > MAX_JWT_BYTES {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT exceeds maximum allowed size",
+        ));
+    }
     let segments = token.split('.').collect::<Vec<_>>();
     if segments.len() != 3 || segments.iter().any(|segment| segment.is_empty()) {
         return Err(ZerothTokenError::invalid_token(
@@ -783,6 +791,18 @@ fn verify_zeroth_signed_token<T: DeserializeOwned>(
             "machine principal claims are not user tokens",
         ));
     }
+    if let Some(nbf_value) = principal.get("nbf") {
+        let Some(nbf) = nbf_value.as_i64() else {
+            return Err(ZerothTokenError::invalid_token(
+                "JWT nbf must be an integer timestamp",
+            ));
+        };
+        if nbf > validation.now.saturating_add(JWT_CLOCK_SKEW_SECONDS) {
+            return Err(ZerothTokenError::invalid_token(
+                "JWT is not valid yet",
+            ));
+        }
+    }
     let claims = decode_jwt_segment::<T>(segments[1])?;
     Ok(claims)
 }
@@ -819,6 +839,16 @@ fn validate_zeroth_claims(
     }
     if claims.exp <= validation.now {
         return Err(ZerothTokenError::invalid_token("JWT has expired"));
+    }
+    if claims.exp <= claims.iat {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT expiry must be after issued-at",
+        ));
+    }
+    if claims.iat > validation.now.saturating_add(JWT_CLOCK_SKEW_SECONDS) {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT issued-at is in the future",
+        ));
     }
     if claims.token_use != validation.token_use.as_str() {
         return Err(ZerothTokenError::invalid_token(format!(
@@ -872,6 +902,11 @@ fn validate_zeroth_issued_access_token_claims(
     if claims.exp <= claims.iat {
         return Err(ZerothTokenError::invalid_token(
             "JWT expiry must be after issued-at",
+        ));
+    }
+    if claims.iat > now.saturating_add(JWT_CLOCK_SKEW_SECONDS) {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT issued-at is in the future",
         ));
     }
     if claims.sub.is_empty() {
@@ -1037,12 +1072,20 @@ pub fn validate_authorization_request_for_client(
                 "code_challenge_method must be S256",
             ));
         }
+        if request.code_challenge.is_none() {
+            return Err(AuthorizationRequestError::invalid_request(
+                "code_challenge is required when code_challenge_method is present",
+            ));
+        }
     }
 
-    if request.code_challenge.is_some() && request.code_challenge_method.is_none() {
-        return Err(AuthorizationRequestError::invalid_request(
-            "code_challenge_method is required when code_challenge is present",
-        ));
+    if let Some(code_challenge) = request.code_challenge.as_deref() {
+        if request.code_challenge_method.is_none() {
+            return Err(AuthorizationRequestError::invalid_request(
+                "code_challenge_method is required when code_challenge is present",
+            ));
+        }
+        validate_pkce_code_challenge(code_challenge)?;
     }
 
     if !client.confidential && request.code_challenge.is_none() {
@@ -1078,6 +1121,12 @@ fn loopback_redirect_uri_matches(registered_uri: &str, request_uri: &str) -> boo
 
     registered.scheme() == "http"
         && requested.scheme() == "http"
+        && registered.fragment().is_none()
+        && requested.fragment().is_none()
+        && registered.username().is_empty()
+        && requested.username().is_empty()
+        && registered.password().is_none()
+        && requested.password().is_none()
         && loopback_host(registered.host_str())
         && loopback_host(requested.host_str())
         && registered.host_str() == requested.host_str()
@@ -1090,7 +1139,7 @@ fn loopback_redirect_uri_matches(registered_uri: &str, request_uri: &str) -> boo
 }
 
 fn loopback_host(host: Option<&str>) -> bool {
-    matches!(host, Some("localhost" | "127.0.0.1" | "::1"))
+    matches!(host, Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 impl AuthorizationRequestError {
@@ -1160,7 +1209,7 @@ impl AuthorizationPrompt {
     }
 
     pub fn allows_session_reuse(&self) -> bool {
-        !matches!(self, Self::Login | Self::SelectAccount)
+        matches!(self, Self::Default | Self::None)
     }
 }
 
@@ -1224,6 +1273,14 @@ fn parse_prompt(raw: &str) -> Result<AuthorizationPrompt, AuthorizationRequestEr
             "prompt must not be empty",
         ));
     }
+    if !values
+        .iter()
+        .all(|value| matches!(*value, "none" | "login" | "consent" | "select_account"))
+    {
+        return Err(AuthorizationRequestError::invalid_request(
+            "prompt must be none, login, consent, or select_account",
+        ));
+    }
     if values.contains(&"none") {
         if values.len() == 1 {
             return Ok(AuthorizationPrompt::None);
@@ -1234,14 +1291,6 @@ fn parse_prompt(raw: &str) -> Result<AuthorizationPrompt, AuthorizationRequestEr
     }
     if values.contains(&"login") {
         return Ok(AuthorizationPrompt::Login);
-    }
-    if !values
-        .iter()
-        .all(|value| matches!(*value, "consent" | "select_account"))
-    {
-        return Err(AuthorizationRequestError::invalid_request(
-            "prompt must be none, login, consent, or select_account",
-        ));
     }
     if values.contains(&"select_account") {
         return Ok(AuthorizationPrompt::SelectAccount);
@@ -1919,6 +1968,7 @@ mod tests {
 
     #[test]
     fn native_loopback_redirect_allows_ephemeral_port() {
+        let valid_challenge = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
         let request = AuthorizationRequest {
             client_id: ClientId("infidelity-macos".to_owned()),
             redirect_uri: "http://localhost:49231/oidc-callback".to_owned(),
@@ -1927,13 +1977,16 @@ mod tests {
             nonce: None,
             prompt: AuthorizationPrompt::Default,
             max_age: None,
-            code_challenge: Some("challenge".to_owned()),
+            code_challenge: Some(valid_challenge.to_owned()),
             code_challenge_method: Some(PkceChallengeMethod::S256),
         };
         let client = Client {
             id: ClientId("infidelity-macos".to_owned()),
             name: "Infidelity macOS".to_owned(),
-            redirect_uris: vec!["http://localhost/oidc-callback".to_owned()],
+            redirect_uris: vec![
+                "http://localhost/oidc-callback".to_owned(),
+                "http://[::1]/oidc-callback".to_owned(),
+            ],
             allowed_origins: vec![],
             allowed_email_domains: vec![],
             enterprise_provider: None,
@@ -1944,10 +1997,17 @@ mod tests {
         assert!(authorization_request_redirect_uri_registered_for_client(
             &request, &client
         ));
+
+        let ipv6_request = AuthorizationRequest {
+            redirect_uri: "http://[::1]:49231/oidc-callback".to_owned(),
+            ..request.clone()
+        };
+        validate_authorization_request_for_client(&ipv6_request, &client).unwrap();
     }
 
     #[test]
     fn native_loopback_redirect_keeps_host_and_path_bounded() {
+        let valid_challenge = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
         let client = Client {
             id: ClientId("infidelity-macos".to_owned()),
             name: "Infidelity macOS".to_owned(),
@@ -1963,6 +2023,8 @@ mod tests {
             "http://localhost:49231/other",
             "https://localhost:49231/oidc-callback",
             "http://localhost.evil.test:49231/oidc-callback",
+            "http://user@localhost:49231/oidc-callback",
+            "http://localhost:49231/oidc-callback#fragment",
         ] {
             let request = AuthorizationRequest {
                 client_id: ClientId("infidelity-macos".to_owned()),
@@ -1972,7 +2034,7 @@ mod tests {
                 nonce: None,
                 prompt: AuthorizationPrompt::Default,
                 max_age: None,
-                code_challenge: Some("challenge".to_owned()),
+                code_challenge: Some(valid_challenge.to_owned()),
                 code_challenge_method: Some(PkceChallengeMethod::S256),
             };
 
@@ -1986,6 +2048,117 @@ mod tests {
                 "redirect_uri is not registered for this client"
             );
         }
+    }
+
+    #[test]
+    fn authorization_validation_rejects_short_pkce_challenge_and_dangling_method() {
+        let client = Client {
+            id: ClientId("ios".to_owned()),
+            name: "iOS".to_owned(),
+            redirect_uris: vec!["wavey://auth/callback".to_owned()],
+            allowed_origins: vec![],
+            allowed_email_domains: vec![],
+            enterprise_provider: None,
+            confidential: true,
+        };
+        let short_challenge = AuthorizationRequest {
+            client_id: ClientId("ios".to_owned()),
+            redirect_uri: "wavey://auth/callback".to_owned(),
+            scope: ScopeSet::new(["openid"]),
+            state: None,
+            nonce: None,
+            prompt: AuthorizationPrompt::Default,
+            max_age: None,
+            code_challenge: Some("short".to_owned()),
+            code_challenge_method: Some(PkceChallengeMethod::S256),
+        };
+        assert_eq!(
+            validate_authorization_request_for_client(&short_challenge, &client)
+                .unwrap_err()
+                .description,
+            "code_challenge must be 43 to 128 characters"
+        );
+        let dangling_method = AuthorizationRequest {
+            code_challenge: None,
+            code_challenge_method: Some(PkceChallengeMethod::S256),
+            ..short_challenge
+        };
+        assert_eq!(
+            validate_authorization_request_for_client(&dangling_method, &client)
+                .unwrap_err()
+                .description,
+            "code_challenge is required when code_challenge_method is present"
+        );
+    }
+
+    #[test]
+    fn prompt_consent_disallows_silent_session_reuse_and_rejects_unknown_combined_tokens() {
+        assert!(!AuthorizationPrompt::Consent.allows_session_reuse());
+        assert!(!AuthorizationPrompt::Login.allows_session_reuse());
+        assert!(!AuthorizationPrompt::SelectAccount.allows_session_reuse());
+        assert!(AuthorizationPrompt::Default.allows_session_reuse());
+        assert!(AuthorizationPrompt::None.allows_session_reuse());
+
+        let url = Url::parse(
+            "https://id.example.com/authorize?response_type=code&client_id=ios&redirect_uri=wavey://auth/callback&scope=openid&prompt=login%20bogus",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_authorization_request(&url).unwrap_err().code,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn zeroth_token_verifier_rejects_future_iat_future_nbf_and_oversized_jwt() {
+        let signing_key = test_signing_key();
+        let jwks = test_jwks(&signing_key, "test-key");
+        let future_iat = signed_test_token(
+            &signing_key,
+            "test-key",
+            &access_token_claims(1_780_000_500),
+        );
+        let future_err = verify_zeroth_access_token(
+            &future_iat,
+            &jwks,
+            "https://id.example.com",
+            "wavey-browser",
+            1_780_000_200,
+        )
+        .unwrap_err();
+        assert_eq!(future_err.description, "JWT issued-at is in the future");
+
+        let nbf_payload = serde_json::json!({
+            "iss": "https://id.example.com",
+            "sub": "usr_123",
+            "aud": "wavey-browser",
+            "iat": 1_780_000_100,
+            "nbf": 1_780_000_500,
+            "exp": 1_780_003_700,
+            "client_id": "wavey-browser",
+            "token_use": "access"
+        });
+        let nbf_token = signed_test_token(&signing_key, "test-key", &nbf_payload);
+        let nbf_err = verify_zeroth_access_token(
+            &nbf_token,
+            &jwks,
+            "https://id.example.com",
+            "wavey-browser",
+            1_780_000_200,
+        )
+        .unwrap_err();
+        assert_eq!(nbf_err.description, "JWT is not valid yet");
+
+        let oversized = format!("a.{}.c", "b".repeat(MAX_JWT_BYTES + 1));
+        let size_err = verify_zeroth_access_token(
+            &oversized,
+            &jwks,
+            "https://id.example.com",
+            "wavey-browser",
+            1_780_000_200,
+        )
+        .unwrap_err();
+        assert_eq!(size_err.description, "JWT exceeds maximum allowed size");
     }
 
     fn test_signing_key() -> SigningKey {

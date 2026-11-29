@@ -163,8 +163,60 @@ test("gated assets cannot inherit shared cache directives from the asset binding
 
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("Cache-Control"), cacheControlForPath(path));
+    assert.ok(response.headers.get("Strict-Transport-Security")?.includes("max-age="));
     for (const header of ["CDN-Cache-Control", "Cloudflare-CDN-Cache-Control", "Surrogate-Control"]) {
       assert.equal(response.headers.get(header), null);
     }
   }
+});
+
+test("configured public paths bypass authentication while protected paths redirect", async () => {
+  const seen = [];
+  const env = {
+    ZEROTH_ISSUER: "https://id.example.com",
+    ZEROTH_PROTECTED_PREFIXES: "/dataroom",
+    ZEROTH_PUBLIC_PATHS: "/dataroom/public",
+    ZEROTH_ASSET_PREFIX: "/dataroom",
+    ASSETS: {
+      async fetch(assetRequest) {
+        seen.push(new URL(assetRequest.url).pathname);
+        return new Response("public ok", { status: 200 });
+      },
+    },
+  };
+
+  const publicRes = await handleGateRequest(new Request("https://app.example.com/dataroom/public/info.html"), env);
+  assert.equal(publicRes.status, 200);
+  assert.equal(await publicRes.text(), "public ok");
+  assert.deepEqual(seen, ["/public/info.html"]);
+
+  const privateRes = await handleGateRequest(new Request("https://app.example.com/dataroom/secret.pdf"), env);
+  assert.equal(privateRes.status, 307);
+});
+
+test("local auth bypass recognizes IPv6 loopback", () => {
+  assert.equal(
+    authBypassEnabled(new Request("http://[::1]:8787/protected"), { ZEROTH_AUTH_BYPASS: "local" }),
+    true,
+  );
+});
+
+test("validation forwards only Zeroth session cookies and disables redirects", async (t) => {
+  let seenHeaders;
+  let seenRedirect;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    seenHeaders = new Headers(init.headers);
+    seenRedirect = init.redirect;
+    return Response.json({ valid: true, kind: "session", clientId: "app-web" });
+  });
+  const request = new Request("https://app.example.com/private/", {
+    headers: { Cookie: "app_secret=do_not_leak; zeroth_session=sess_ok; other=1" },
+  });
+  const ok = await isAuthenticated(request, {
+    ZEROTH_CLIENT_ID: "app-web",
+    ZEROTH_ISSUER: "https://id.example.com",
+  });
+  assert.equal(ok, true);
+  assert.equal(seenHeaders.get("Cookie"), "zeroth_session=sess_ok");
+  assert.equal(seenRedirect, "error");
 });

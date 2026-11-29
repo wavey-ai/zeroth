@@ -244,11 +244,33 @@ pub(super) async fn stream(mut request: Request, env: Env) -> worker::Result<Res
     {
         return error_response("audit_stream_unavailable", 503);
     }
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+        let subjects = [rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_AUDIT_STREAM_IP,
+                window_seconds: 5 * 60,
+                max_attempts: 300,
+            },
+            ip.as_str(),
+        )];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+    }
     let authorization = request_header(&request, "Authorization")?;
     if !token_matches(&configured, authorization.as_deref()) {
         return error_response("unauthorized", 401);
     }
-    let db = env.d1(D1_BINDING)?;
     let path = canonical_route_path(url.path());
     match (request.method(), path.as_ref()) {
         (Method::Get, "/audit/stream") => {

@@ -39,6 +39,7 @@ impl Authorizer {
             config,
             http: Client::builder()
                 .timeout(Duration::from_secs(3))
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent("Zeroth-AWS-Authorizer/1.0")
                 .build()?,
             jwks: Mutex::new(None),
@@ -51,7 +52,7 @@ impl Authorizer {
                 return Some(cached.keys.clone());
             }
         }
-        let response = self
+        let mut response = self
             .http
             .get(&self.config.jwks_url)
             .header("accept", "application/json")
@@ -65,9 +66,12 @@ impl Authorizer {
         {
             return None;
         }
-        let bytes = response.bytes().await.ok()?;
-        if bytes.len() > MAX_JWKS_BYTES {
-            return None;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_JWKS_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let keys: ZerothJwks = serde_json::from_slice(&bytes).ok()?;
         zeroth_oidc::validate_zeroth_jwks(&keys).ok()?;

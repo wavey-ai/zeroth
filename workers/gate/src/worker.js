@@ -5,9 +5,12 @@ const DEFAULT_SECURITY_HEADERS = {
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Resource-Policy": "same-origin",
   "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
 };
+
+const DEFAULT_SESSION_COOKIE_NAMES = ["__Host-zeroth_session", "zeroth_session"];
 
 export default {
   async fetch(request, env, ctx) {
@@ -34,7 +37,7 @@ export async function handleGateRequest(request, env = {}, _ctx = {}) {
     return withSecurityHeaders(new Response("Not found\n", { status: 404 }), url, env, request.method === "HEAD");
   }
 
-  if (route.protected && !(await isAuthenticated(request, env))) {
+  if (route.protected && !isPublicPath(url.pathname, route) && !(await isAuthenticated(request, env))) {
     return redirectNoStore(loginUrl(request, env).toString(), url, env);
   }
 
@@ -51,8 +54,8 @@ export async function isAuthenticated(request, env = {}) {
 
   const validateUrl = new URL(env.ZEROTH_VALIDATE_URL || "/validate", issuerFromEnv(env));
   const headers = new Headers({ Accept: "application/json" });
-  const cookie = request.headers.get("Cookie");
-  if (cookie) headers.set("Cookie", cookie);
+  const forwardedCookie = filterSessionCookies(request.headers.get("Cookie"), env);
+  if (forwardedCookie) headers.set("Cookie", forwardedCookie);
   const authorization = request.headers.get("Authorization");
   if (authorization) headers.set("Authorization", authorization);
 
@@ -63,6 +66,7 @@ export async function isAuthenticated(request, env = {}) {
     const response = await fetch(validateUrl.toString(), {
       method: "GET",
       headers,
+      redirect: "error",
       signal: controller.signal,
     });
     if (!response.ok) return false;
@@ -97,8 +101,12 @@ export function routeConfig(env = {}) {
   };
 }
 
+export function isPublicPath(pathname, route) {
+  return route.publicPaths.some((path) => pathMatchesPrefix(pathname, path));
+}
+
 export function pathAllowedByRoute(pathname, route) {
-  return route.publicPaths.some((path) => pathMatchesPrefix(pathname, path))
+  return isPublicPath(pathname, route)
     || route.protectedPrefixes.some((prefix) => pathMatchesPrefix(pathname, prefix));
 }
 
@@ -117,9 +125,25 @@ export function authBypassEnabled(request, env = {}) {
   if (["1", "true", "yes", "on", "always"].includes(mode)) return true;
   if (["local", "localhost", "auto", "local-only"].includes(mode)) {
     const hostname = new URL(request.url).hostname.toLowerCase();
-    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
   }
   return false;
+}
+
+function filterSessionCookies(cookieHeader, env = {}) {
+  if (!cookieHeader) return "";
+  const configured = String(env.ZEROTH_SESSION_COOKIE_NAME || "").trim();
+  const allowed = configured ? [configured] : DEFAULT_SESSION_COOKIE_NAMES;
+  return cookieHeader
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => {
+      const idx = part.indexOf("=");
+      if (idx <= 0) return false;
+      const name = part.slice(0, idx).trim();
+      return allowed.includes(name);
+    })
+    .join("; ");
 }
 
 export function cacheControlForPath(pathname) {
