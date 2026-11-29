@@ -1429,6 +1429,35 @@ struct DbSchemaStatusResponse {
     migrations: Vec<DbMigrationStatus>,
     compatibility_columns: Vec<DbCompatibilityColumnStatus>,
     client_count: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signing_keys: Option<SigningKeyStatusResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SigningKeyStatusResponse {
+    active_kid: String,
+    algorithm: &'static str,
+    previous_kids: Vec<String>,
+    total_published_keys: usize,
+    rotation_hint: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct D1CleanupTableSummary {
+    table: &'static str,
+    deleted_rows: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct D1CleanupResponse {
+    ok: bool,
+    ran_at: i32,
+    deleted_rows: i64,
+    cleared_expired_client_secrets: i64,
+    tables: Vec<D1CleanupTableSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1964,6 +1993,151 @@ struct AdminUserResponse {
 #[serde(rename_all = "camelCase")]
 struct AdminUsersResponse {
     users: Vec<AdminUserResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+    has_more: bool,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum AdminUserStatusFilter {
+    Active,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum AdminUserRoleFilter {
+    Admin,
+    Member,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct AdminUserListQuery {
+    tenant_id: Option<String>,
+    search: Option<String>,
+    status: Option<AdminUserStatusFilter>,
+    role: Option<AdminUserRoleFilter>,
+    cursor: Option<(i32, String)>,
+    limit: i32,
+}
+
+const ADMIN_USER_LIST_DEFAULT_LIMIT: i32 = 50;
+const ADMIN_USER_LIST_MAX_LIMIT: i32 = 100;
+
+fn encode_admin_user_cursor(updated_at: i32, id: &str) -> String {
+    URL_SAFE_NO_PAD.encode(format!("{updated_at}:{id}"))
+}
+
+fn decode_admin_user_cursor(raw: &str) -> Result<(i32, String), ClientManagementError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw.trim())
+        .map_err(|_| ClientManagementError::invalid_request("invalid user pagination cursor"))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ClientManagementError::invalid_request("invalid user pagination cursor"))?;
+    let (ts_str, id) = text
+        .split_once(':')
+        .ok_or_else(|| ClientManagementError::invalid_request("invalid user pagination cursor"))?;
+    let updated_at = ts_str
+        .parse::<i32>()
+        .map_err(|_| ClientManagementError::invalid_request("invalid user pagination cursor"))?;
+    if id.is_empty() || id.len() > 128 {
+        return Err(ClientManagementError::invalid_request(
+            "invalid user pagination cursor",
+        ));
+    }
+    Ok((updated_at, id.to_owned()))
+}
+
+fn escape_sql_like_pattern(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('%');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn parse_admin_user_list_query(url: &url::Url) -> Result<AdminUserListQuery, ClientManagementError> {
+    let tenant_id = query_param(url, "tenant_id")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let search = match query_param(url, "search")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) if value.chars().count() > 128 => {
+            return Err(ClientManagementError::invalid_request(
+                "search query must be 128 characters or fewer",
+            ));
+        }
+        other => other,
+    };
+    let status = match query_param(url, "status")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .as_deref()
+    {
+        None => None,
+        Some("active") => Some(AdminUserStatusFilter::Active),
+        Some("disabled") => Some(AdminUserStatusFilter::Disabled),
+        Some(_) => {
+            return Err(ClientManagementError::invalid_request(
+                "status must be active or disabled",
+            ));
+        }
+    };
+    let role = match query_param(url, "role")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .as_deref()
+    {
+        None => None,
+        Some("admin") => Some(AdminUserRoleFilter::Admin),
+        Some("member") => Some(AdminUserRoleFilter::Member),
+        Some(_) => {
+            return Err(ClientManagementError::invalid_request(
+                "role must be admin or member",
+            ));
+        }
+    };
+    let cursor = match query_param(url, "cursor")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        None => None,
+        Some(raw) => Some(decode_admin_user_cursor(&raw)?),
+    };
+    let limit = match query_param(url, "limit")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        None => ADMIN_USER_LIST_DEFAULT_LIMIT,
+        Some(raw) => {
+            let parsed = raw
+                .parse::<i32>()
+                .map_err(|_| ClientManagementError::invalid_request("invalid limit"))?;
+            if !(1..=ADMIN_USER_LIST_MAX_LIMIT).contains(&parsed) {
+                return Err(ClientManagementError::invalid_request(
+                    "limit must be between 1 and 100",
+                ));
+            }
+            parsed
+        }
+    };
+    Ok(AdminUserListQuery {
+        tenant_id,
+        search,
+        status,
+        role,
+        cursor,
+        limit,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3191,6 +3365,8 @@ struct SessionListItemResponse {
     last_used_at: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_label: Option<String>,
     current: bool,
 }
 
@@ -3672,6 +3848,16 @@ pub async fn scheduled(_event: ScheduledEvent, env: Env, _context: ScheduleConte
     if google_directory_worker::sync_due(&env).await.is_err() {
         tracing::error!(target: "zeroth.audit.directory", code = "directory_scheduling_failed");
     }
+    if let Ok(db) = env.d1(D1_BINDING) {
+        let now = unix_timestamp_seconds();
+        if let Err(error) = sweep_expired_d1_state(&db, now).await {
+            tracing::error!(
+                target: "zeroth.audit.cleanup",
+                code = "d1_cleanup_failed",
+                error = %error
+            );
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3748,6 +3934,7 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         (Method::Get, "/authorize") => authorize(request, env).await,
         (Method::Get, "/__zeroth/db/status") => d1_schema_status(request, env).await,
         (Method::Post, "/__zeroth/db/ensure") => ensure_d1_schema(request, env).await,
+        (Method::Post, "/__zeroth/db/cleanup") => cleanup_d1_state(request, env).await,
         (Method::Get | Method::Post, "/oauth2/callback") => provider_callback(request, env).await,
         (Method::Get | Method::Post, "/service-clients") => {
             service_clients::manage(request, env).await
@@ -3783,6 +3970,9 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         (Method::Post, "/password/register") => password_register(request, env).await,
         (Method::Post, "/password/login") => password_login(request, env).await,
         (Method::Post, "/password/change") => password_change(request, env).await,
+        (Method::Post, "/password/reset/request") => password_reset_request(request, env).await,
+        (Method::Get, "/password/reset/confirm") => password_reset_confirm(request, env).await,
+        (Method::Post, "/password/reset/complete") => password_reset_complete(request, env).await,
         (Method::Post, "/wallet/challenge") => evm_wallet_challenge(request, env).await,
         (Method::Post, "/wallet/verify") => evm_wallet_verify(request, env).await,
         (Method::Post, "/magic-links") => magic_link_request(request, env).await,
@@ -4506,16 +4696,31 @@ async fn users(mut request: Request, env: Env) -> worker::Result<Response> {
                 return json(&response);
             }
 
-            let tenant_id = query_param(&request_url, "tenant_id");
-            let rows = list_admin_user_rows_for_tenant(&db, now, tenant_id.as_deref()).await?;
+            let query = match parse_admin_user_list_query(&request_url) {
+                Ok(query) => query,
+                Err(error) => return client_management_error_json(&error),
+            };
+            let mut rows = list_admin_user_rows_filtered(&db, now, &query).await?;
+            let has_more = rows.len() > query.limit as usize;
+            if has_more {
+                rows.truncate(query.limit as usize);
+            }
+            let next_cursor = has_more.then(|| {
+                rows.last()
+                    .map(|row| encode_admin_user_cursor(row.updated_at, &row.id))
+            }).flatten();
             let mut users = rows
                 .into_iter()
                 .map(admin_user_response_from_row)
                 .collect::<Vec<_>>();
-            if let Some(tenant) = tenant_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(tenant) = query.tenant_id.as_deref() {
                 provisioning_admin::hydrate_tenant_access(&db, tenant, now, &mut users).await?;
             }
-            json(&AdminUsersResponse { users })
+            json(&AdminUsersResponse {
+                users,
+                next_cursor,
+                has_more,
+            })
         }
         Method::Patch => {
             let Some(user_id) = query_param(&request_url, "user_id") else {
@@ -6529,6 +6734,542 @@ async fn password_change(mut request: Request, env: Env) -> worker::Result<Respo
     )
     .await?;
     let response = json(&serde_json::json!({ "ok": true, "otherSessionsRevoked": true }))?;
+    with_cors_actual_headers(response, origin.as_deref())
+}
+
+const PASSWORD_RESET_TTL_SECONDS: i32 = 15 * 60;
+const RATE_LIMIT_SCOPE_PASSWORD_RESET_IP: &str = "password.reset.ip";
+const RATE_LIMIT_SCOPE_PASSWORD_RESET_EMAIL: &str = "password.reset.email";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+struct PasswordResetRequestPayload {
+    email: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+struct PasswordResetCompletePayload {
+    token: String,
+    #[serde(alias = "new_password")]
+    new_password: String,
+    #[serde(default, alias = "confirm_password")]
+    confirm_password: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+struct PasswordResetRow {
+    token_hash: String,
+    user_id: String,
+    email: String,
+    expires_at: i32,
+    #[serde(default)]
+    consumed_at: Option<i32>,
+    created_at: i32,
+}
+
+fn password_reset_confirm_url(config: &ZerothServerConfig, token: &str) -> Result<String, String> {
+    let base = config.public_base_url.trim_end_matches('/');
+    let mut url = url::Url::parse(&format!("{base}/password/reset/confirm"))
+        .map_err(|error| format!("invalid password reset confirm URL: {error}"))?;
+    url.query_pairs_mut().append_pair("token", token);
+    Ok(url.to_string())
+}
+
+fn render_password_reset_document(product_name: &str, token: &str, error_message: Option<&str>) -> String {
+    let escaped_product = html_escape(product_name);
+    let escaped_token = html_escape(token);
+    let alert = error_message
+        .map(|msg| {
+            format!(
+                r#"<p class="alert" role="alert">{}</p>"#,
+                html_escape(msg)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reset password · {escaped_product}</title><style>:root{{color-scheme:light;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#f6f8fa;color:#24292f}}main{{width:min(420px,100%);background:#fff;border:1px solid #d0d7de;border-radius:10px;padding:24px;box-shadow:0 12px 32px rgba(31,35,40,.08)}}h1{{margin:0 0 8px;font-size:20px}}p{{margin:0 0 14px;color:#57606a;font-size:14px;line-height:1.5}}.alert{{border:1px solid #f0bdc0;border-left:3px solid #cf222e;background:#fff3f3;color:#8b1a1f;border-radius:6px;padding:10px 12px}}form{{display:grid;gap:12px}}label{{display:grid;gap:5px;font-size:12px;font-weight:700;color:#57606a}}input{{min-height:38px;border:1px solid #afb8c1;border-radius:6px;padding:6px 10px;font:inherit;color:#24292f}}input:focus-visible,button:focus-visible,a:focus-visible{{outline:3px solid rgba(9,105,218,.35);outline-offset:2px}}button{{min-height:40px;border:1px solid #0969da;border-radius:6px;background:#0969da;color:#fff;font:inherit;font-weight:600;cursor:pointer}}button:hover{{background:#0550ae}}.foot{{margin-top:14px;font-size:13px}}a{{color:#0969da;text-decoration:none}}a:hover{{text-decoration:underline}}</style></head><body><main><h1>Choose a new password</h1><p>Enter a new password of at least 15 characters for your {escaped_product} account. Resetting your password signs out all active sessions.</p>{alert}<form method="post" action="/password/reset/complete"><input type="hidden" name="token" value="{escaped_token}"><label>New password<input name="newPassword" type="password" autocomplete="new-password" minlength="15" required></label><label>Confirm new password<input name="confirmPassword" type="password" autocomplete="new-password" minlength="15" required></label><button type="submit">Reset password</button></form><p class="foot"><a href="/login">Back to sign in</a></p></main></body></html>"#
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn insert_password_reset(
+    db: &worker::d1::D1Database,
+    token_hash: &str,
+    user_id: &str,
+    email: &str,
+    expires_at: i32,
+    now: i32,
+) -> worker::Result<()> {
+    let args = [
+        worker::d1::D1Type::Text(token_hash),
+        worker::d1::D1Type::Text(user_id),
+        worker::d1::D1Type::Text(email),
+        worker::d1::D1Type::Integer(expires_at),
+        worker::d1::D1Type::Integer(now),
+    ];
+    db.prepare(
+        "INSERT INTO zeroth_password_resets (token_hash, user_id, email, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind_refs(&args)?
+    .run()
+    .await?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn get_password_reset(
+    db: &worker::d1::D1Database,
+    token_hash: &str,
+) -> worker::Result<Option<PasswordResetRow>> {
+    let args = [worker::d1::D1Type::Text(token_hash)];
+    db.prepare(
+        "SELECT token_hash, user_id, email, expires_at, consumed_at, created_at
+         FROM zeroth_password_resets
+         WHERE token_hash = ?
+         LIMIT 1",
+    )
+    .bind_refs(&args)?
+    .first::<PasswordResetRow>(None)
+    .await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn consume_password_reset(
+    db: &worker::d1::D1Database,
+    token_hash: &str,
+    now: i32,
+) -> worker::Result<bool> {
+    let args = [
+        worker::d1::D1Type::Integer(now),
+        worker::d1::D1Type::Text(token_hash),
+        worker::d1::D1Type::Integer(now),
+    ];
+    let result = db
+        .prepare(
+            "UPDATE zeroth_password_resets
+             SET consumed_at = ?
+             WHERE token_hash = ?
+               AND consumed_at IS NULL
+               AND expires_at > ?",
+        )
+        .bind_refs(&args)?
+        .run()
+        .await?;
+    Ok(result
+        .meta()?
+        .and_then(|meta| meta.changes)
+        .is_some_and(|changes| changes > 0))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn revoke_all_sessions_and_tokens_for_user(
+    db: &worker::d1::D1Database,
+    user_id: &str,
+    now: i32,
+) -> worker::Result<()> {
+    let session_args = [
+        worker::d1::D1Type::Integer(now),
+        worker::d1::D1Type::Text(user_id),
+    ];
+    let token_args = [
+        worker::d1::D1Type::Integer(now),
+        worker::d1::D1Type::Text(user_id),
+    ];
+    db.batch(vec![
+        db.prepare(
+            "UPDATE zeroth_sessions
+             SET revoked_at = ?
+             WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .bind_refs(&session_args)?,
+        db.prepare(
+            "UPDATE zeroth_refresh_tokens
+             SET revoked_at = ?
+             WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .bind_refs(&token_args)?,
+    ])
+    .await?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn password_reset_request(mut request: Request, env: Env) -> worker::Result<Response> {
+    let url = request.url()?;
+    let config = server_config(&env, &url);
+    let origin = request_origin_for_config(&request, &config)?;
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let rate_limit_key = rate_limit_key_from_env(&env).map_err(worker_error)?;
+
+    let body = match local_auth_body_from_request::<PasswordResetRequestPayload>(&mut request).await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            let response = oauth_error_json("invalid_request", error, 400)?;
+            return with_cors_actual_headers(response, origin.as_deref());
+        }
+    };
+    let email = match validate_local_auth_email(&body.email) {
+        Ok(email) => email,
+        Err(error) => {
+            let response = oauth_error_json("invalid_request", error, 400)?;
+            return with_cors_actual_headers(response, origin.as_deref());
+        }
+    };
+
+    let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+    let subjects = [
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_PASSWORD_RESET_IP,
+                window_seconds: 15 * 60,
+                max_attempts: 20,
+            },
+            ip.as_str(),
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_PASSWORD_RESET_EMAIL,
+                window_seconds: 15 * 60,
+                max_attempts: 3,
+            },
+            email.as_str(),
+        ),
+    ];
+    if let Some(blocked) = rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await? {
+        let response = rate_limit_error_json(blocked.retry_after_seconds)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        let response = rate_limit_error_json(blocked.retry_after_seconds)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+
+    if let Some(credential) = get_local_credential(&db, &email).await? {
+        if credential.disabled_at.is_none() {
+            if let Some(user) = get_user(&db, &credential.user_id).await? {
+                if user.disabled_at.is_none() {
+                    let token = random_token()?;
+                    let token_hash = hash_secret(&token);
+                    let expires_at = now.saturating_add(PASSWORD_RESET_TTL_SECONDS);
+                    insert_password_reset(&db, &token_hash, &user.id, &email, expires_at, now)
+                        .await?;
+                    if let Ok(link) = password_reset_confirm_url(&config, &token) {
+                        let _ = send_password_reset_email(&env, &email, &link).await;
+                    }
+                    let _ = record_audit_event(
+                        &db,
+                        &request,
+                        "password.reset.request",
+                        Some(&user.id),
+                        None,
+                        Some("zeroth"),
+                        serde_json::json!({ "issued": true }),
+                        now,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    // Uniform response regardless of account existence to prevent email enumeration.
+    let response = json(&serde_json::json!({
+        "ok": true,
+        "message": "If an account with a password exists for that email, a reset link has been sent."
+    }))?;
+    with_cors_actual_headers(response, origin.as_deref())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn password_reset_confirm(request: Request, env: Env) -> worker::Result<Response> {
+    let url = request.url()?;
+    let config = server_config(&env, &url);
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let product_name = product_name_from_env(&env);
+    let login_href = format!("{}/login", config.public_base_url.trim_end_matches('/'));
+    let Some(token) = query_param(&url, "token").filter(|value| !value.trim().is_empty()) else {
+        let doc = render_browser_error_document(
+            "Invalid password reset link",
+            "Password reset link is invalid",
+            "This password reset link is missing a token. Request a new password reset from the sign-in page.",
+            &login_href,
+            "Back to sign in",
+        );
+        return with_confirmation_document_headers(Response::from_html(doc)?.with_status(400));
+    };
+
+    let token_hash = hash_secret(&token);
+    let row = get_password_reset(&db, &token_hash).await?;
+    let valid = row
+        .as_ref()
+        .is_some_and(|row| row.consumed_at.is_none() && row.expires_at > now);
+    if !valid {
+        let doc = render_browser_error_document(
+            "Expired password reset link",
+            "Password reset link has expired",
+            "This password reset link has expired or was already used. Request a new reset link from the sign-in page.",
+            &login_href,
+            "Back to sign in",
+        );
+        return with_confirmation_document_headers(Response::from_html(doc)?.with_status(410));
+    }
+
+    let doc = render_password_reset_document(&product_name, &token, None);
+    with_confirmation_document_headers(Response::from_html(doc)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn password_reset_complete(mut request: Request, env: Env) -> worker::Result<Response> {
+    let url = request.url()?;
+    let config = server_config(&env, &url);
+    let origin = request_origin_for_config(&request, &config)?;
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let product_name = product_name_from_env(&env);
+    let login_href = format!("{}/login", config.public_base_url.trim_end_matches('/'));
+    let prefers_html = request_prefers_html(&request);
+    let rate_limit_key = rate_limit_key_from_env(&env).map_err(worker_error)?;
+
+    let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+    let subjects = [rate_limit_subject(
+        RateLimitPolicy {
+            scope: RATE_LIMIT_SCOPE_PASSWORD_RESET_IP,
+            window_seconds: 15 * 60,
+            max_attempts: 20,
+        },
+        ip.as_str(),
+    )];
+    if let Some(blocked) = rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await? {
+        if prefers_html {
+            let doc = render_browser_error_document(
+                "Too many attempts",
+                "Too many password reset attempts",
+                "Please wait a few minutes and try again.",
+                &login_href,
+                "Back to sign in",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(429));
+        }
+        let response = rate_limit_error_json(blocked.retry_after_seconds)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        if prefers_html {
+            let doc = render_browser_error_document(
+                "Too many attempts",
+                "Too many password reset attempts",
+                "Please wait a few minutes and try again.",
+                &login_href,
+                "Back to sign in",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(429));
+        }
+        let response = rate_limit_error_json(blocked.retry_after_seconds)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+
+    let content_type = request
+        .headers()
+        .get("Content-Type")?
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let payload: PasswordResetCompletePayload = if content_type.contains("application/json") {
+        match local_auth_body_from_request::<PasswordResetCompletePayload>(&mut request).await {
+            Ok(body) => body,
+            Err(error) => {
+                let response = oauth_error_json("invalid_request", error, 400)?;
+                return with_cors_actual_headers(response, origin.as_deref());
+            }
+        }
+    } else {
+        let fields = match read_bounded_form_fields(&mut request, OAUTH_FORM_BODY_LIMIT).await {
+            Ok(fields) => fields,
+            Err(error) => {
+                if prefers_html {
+                    let doc = render_browser_error_document(
+                        "Invalid request",
+                        "Could not read password reset form",
+                        &error,
+                        &login_href,
+                        "Back to sign in",
+                    );
+                    return with_confirmation_document_headers(
+                        Response::from_html(doc)?.with_status(400),
+                    );
+                }
+                let response = oauth_error_json("invalid_request", error, 400)?;
+                return with_cors_actual_headers(response, origin.as_deref());
+            }
+        };
+        PasswordResetCompletePayload {
+            token: fields.get("token").cloned().unwrap_or_default(),
+            new_password: fields
+                .get("newPassword")
+                .or_else(|| fields.get("new_password"))
+                .cloned()
+                .unwrap_or_default(),
+            confirm_password: fields
+                .get("confirmPassword")
+                .or_else(|| fields.get("confirm_password"))
+                .cloned(),
+        }
+    };
+
+    if payload.token.trim().is_empty() {
+        if prefers_html {
+            let doc = render_browser_error_document(
+                "Invalid password reset",
+                "Missing password reset token",
+                "Request a new password reset link from the sign-in page.",
+                &login_href,
+                "Back to sign in",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(400));
+        }
+        let response = oauth_error_json("invalid_request", "missing password reset token", 400)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+
+    if let Some(confirm) = payload.confirm_password.as_deref() {
+        if confirm != payload.new_password {
+            if prefers_html {
+                let doc = render_password_reset_document(
+                    &product_name,
+                    &payload.token,
+                    Some("New password and confirmation do not match."),
+                );
+                return with_confirmation_document_headers(
+                    Response::from_html(doc)?.with_status(400),
+                );
+            }
+            let response = oauth_error_json(
+                "invalid_request",
+                "new password and confirmation do not match",
+                400,
+            )?;
+            return with_cors_actual_headers(response, origin.as_deref());
+        }
+    }
+
+    let token_hash = hash_secret(&payload.token);
+    let Some(row) = get_password_reset(&db, &token_hash).await? else {
+        if prefers_html {
+            let doc = render_browser_error_document(
+                "Expired password reset link",
+                "Password reset link has expired",
+                "This password reset link is invalid or has expired. Request a new link from the sign-in page.",
+                &login_href,
+                "Back to sign in",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(410));
+        }
+        let response =
+            oauth_error_json("invalid_grant", "password reset token is invalid or expired", 400)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    };
+    if row.consumed_at.is_some() || row.expires_at <= now {
+        if prefers_html {
+            let doc = render_browser_error_document(
+                "Expired password reset link",
+                "Password reset link has expired",
+                "This password reset link has expired or was already used. Request a new link from the sign-in page.",
+                &login_href,
+                "Back to sign in",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(410));
+        }
+        let response =
+            oauth_error_json("invalid_grant", "password reset token is invalid or expired", 400)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+
+    if let Err(error) = validate_local_auth_password_for_email(&payload.new_password, &row.email) {
+        if prefers_html {
+            let doc = render_password_reset_document(&product_name, &payload.token, Some(&error));
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(400));
+        }
+        let response = oauth_error_json("invalid_request", error, 400)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+
+    let Some(user) = get_user(&db, &row.user_id).await? else {
+        let response = oauth_error_json("invalid_grant", "account is no longer active", 403)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    };
+    if user.disabled_at.is_some() {
+        let response = oauth_error_json("access_denied", "account is disabled", 403)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+
+    if !consume_password_reset(&db, &token_hash, now).await? {
+        if prefers_html {
+            let doc = render_browser_error_document(
+                "Password reset link already used",
+                "Password reset link was already used",
+                "This password reset link has already been used. Sign in with your new password or request another link.",
+                &login_href,
+                "Back to sign in",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(410));
+        }
+        let response =
+            oauth_error_json("invalid_grant", "password reset token was already used", 400)?;
+        return with_cors_actual_headers(response, origin.as_deref());
+    }
+
+    let peppers = password_pepper_from_env(&env).map_err(worker_error)?;
+    let salt = random_token()?;
+    let password_hash =
+        password_hash_current(&payload.new_password, &salt, peppers.current.value.as_slice())
+            .await?;
+    upsert_local_credential(
+        &db,
+        &row.email,
+        &user.id,
+        &password_hash,
+        &salt,
+        &peppers.current.id,
+        PASSWORD_PBKDF2_ITERATIONS,
+        now,
+    )
+    .await?;
+    revoke_all_sessions_and_tokens_for_user(&db, &user.id, now).await?;
+    record_audit_event(
+        &db,
+        &request,
+        "password.reset.complete",
+        Some(&user.id),
+        None,
+        Some("zeroth"),
+        serde_json::json!({ "sessionsRevoked": true }),
+        now,
+    )
+    .await?;
+
+    if prefers_html {
+        let doc = render_browser_error_document(
+            "Password updated",
+            "Your password has been updated",
+            "All previous sessions were signed out. You can now sign in with your new password.",
+            &login_href,
+            "Sign in",
+        );
+        return with_confirmation_document_headers(Response::from_html(doc)?);
+    }
+
+    let response = json(&serde_json::json!({ "ok": true, "sessionsRevoked": true }))?;
     with_cors_actual_headers(response, origin.as_deref())
 }
 
@@ -9068,6 +9809,7 @@ fn known_route_path(path: &str) -> bool {
             | "/authorize"
             | "/__zeroth/db/status"
             | "/__zeroth/db/ensure"
+            | "/__zeroth/db/cleanup"
             | "/oauth2/callback"
             | "/oauth/token"
             | "/oauth/revoke"
@@ -9089,6 +9831,9 @@ fn known_route_path(path: &str) -> bool {
             | "/password/register"
             | "/password/login"
             | "/password/change"
+            | "/password/reset/request"
+            | "/password/reset/confirm"
+            | "/password/reset/complete"
             | "/wallet/challenge"
             | "/wallet/verify"
             | "/magic-links"
@@ -9316,6 +10061,7 @@ const DELETE_ACCOUNT_DATA_SQL: &[&str] = &[
     "DELETE FROM zeroth_passkey_credentials WHERE user_id = ?",
     "DELETE FROM zeroth_local_credentials WHERE user_id = ?",
     "DELETE FROM zeroth_magic_links WHERE user_id = ?",
+    "DELETE FROM zeroth_password_resets WHERE user_id = ?",
     "DELETE FROM zeroth_account_identities WHERE user_id = ?",
     "DELETE FROM zeroth_identities WHERE user_id = ?",
     "DELETE FROM zeroth_tenant_audit_readers WHERE user_id = ?",
@@ -11153,6 +11899,67 @@ fn identity_ui_rows(identities: &[IdentityRow]) -> Vec<IdentityUi> {
         .collect()
 }
 
+fn summarize_user_agent(user_agent: &str) -> String {
+    let ua = user_agent.trim();
+    if ua.is_empty() {
+        return "Unknown device".to_owned();
+    }
+    let lower = ua.to_ascii_lowercase();
+    if lower.starts_with("zeroth-cli/") || lower.contains("zeroth-cli") {
+        return "Zeroth CLI".to_owned();
+    }
+    if lower.starts_with("curl/") {
+        return "curl".to_owned();
+    }
+
+    let browser = if lower.contains("edg/") || lower.contains("edgios/") || lower.contains("edga/")
+    {
+        Some("Edge")
+    } else if lower.contains("opr/") || lower.contains("opera") {
+        Some("Opera")
+    } else if lower.contains("fxios/") || lower.contains("firefox/") {
+        Some("Firefox")
+    } else if lower.contains("crios/") || lower.contains("chrome/") || lower.contains("chromium/") {
+        Some("Chrome")
+    } else if lower.contains("safari/") {
+        Some("Safari")
+    } else {
+        None
+    };
+
+    let os = if lower.contains("ipad") {
+        Some("iPadOS")
+    } else if lower.contains("iphone") || lower.contains("cpu iphone os") {
+        Some("iOS")
+    } else if lower.contains("android") {
+        Some("Android")
+    } else if lower.contains("mac os x") || lower.contains("macintosh") {
+        Some("macOS")
+    } else if lower.contains("windows") {
+        Some("Windows")
+    } else if lower.contains("cros") {
+        Some("ChromeOS")
+    } else if lower.contains("linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+
+    match (browser, os) {
+        (Some(browser), Some(os)) => format!("{browser} on {os}"),
+        (Some(browser), None) => browser.to_owned(),
+        (None, Some(os)) => os.to_owned(),
+        (None, None) => {
+            let truncated = ua.chars().take(64).collect::<String>();
+            if ua.chars().count() > 64 {
+                format!("{truncated}…")
+            } else {
+                truncated
+            }
+        }
+    }
+}
+
 fn session_ui_rows(sessions: &[SessionRow], current_session_id: &str) -> Vec<SessionUi> {
     sessions
         .iter()
@@ -11163,7 +11970,10 @@ fn session_ui_rows(sessions: &[SessionRow], current_session_id: &str) -> Vec<Ses
             created_at: Some(session.created_at.to_string()),
             expires_at: Some(session.expires_at.to_string()),
             last_used_at: session.last_used_at.map(|ts| ts.to_string()),
-            user_agent: session.user_agent.clone(),
+            user_agent: session
+                .user_agent
+                .as_deref()
+                .map(summarize_user_agent),
         })
         .collect()
 }
@@ -13216,86 +14026,140 @@ async fn get_admin_user_row(
     .await
 }
 
+const ADMIN_USER_LIST_QUERY_SQL: &str = "\
+SELECT u.id, u.primary_email, u.display_name, u.picture_url, u.created_at,
+       u.updated_at, u.disabled_at,
+       (SELECT COUNT(*)
+          FROM (
+              SELECT provider_id, provider_subject
+              FROM zeroth_account_identities
+              WHERE user_id = u.id
+              UNION
+              SELECT provider_id, provider_subject
+              FROM zeroth_identities
+              WHERE user_id = u.id
+          )) AS identity_count,
+       (SELECT COUNT(*)
+          FROM zeroth_sessions s
+         WHERE s.user_id = u.id
+           AND s.revoked_at IS NULL
+           AND s.expires_at > ?) AS active_session_count,
+       EXISTS (
+           SELECT 1
+           FROM (
+               SELECT provider_id, email, email_verified
+               FROM zeroth_account_identities
+               WHERE user_id = u.id
+               UNION ALL
+               SELECT li.provider_id, li.email, li.email_verified
+               FROM zeroth_identities li
+               WHERE li.user_id = u.id
+                 AND NOT EXISTS (
+                     SELECT 1 FROM zeroth_account_identities ai
+                     WHERE ai.account_namespace = 'global'
+                       AND ai.provider_id = li.provider_id
+                       AND ai.provider_subject = li.provider_subject
+                 )
+           ) i
+           WHERE i.email = u.primary_email
+             AND i.email_verified != 0
+             AND i.provider_id IN ('google', 'google_workspace', 'apple', 'zeroth', 'magic_link')
+           LIMIT 1
+       ) AS email_verified,
+       EXISTS (
+           SELECT 1
+           FROM zeroth_admin_memberships am
+           WHERE am.user_id = u.id
+             AND am.disabled_at IS NULL
+           LIMIT 1
+       ) AS admin_membership_active
+  FROM zeroth_users u
+ WHERE (? IS NULL OR EXISTS (
+     SELECT 1 FROM zeroth_account_identities ai
+     WHERE ai.user_id = u.id AND ai.account_namespace = ?
+ ))
+   AND (? IS NULL OR lower(COALESCE(u.primary_email, '')) LIKE ? ESCAPE '\\'
+                  OR lower(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\\'
+                  OR lower(u.id) LIKE ? ESCAPE '\\')
+   AND (? IS NULL
+        OR (? = 'active' AND u.disabled_at IS NULL)
+        OR (? = 'disabled' AND u.disabled_at IS NOT NULL))
+   AND (? IS NULL
+        OR (? = 'admin' AND EXISTS (
+            SELECT 1 FROM zeroth_admin_memberships am
+            WHERE am.user_id = u.id AND am.disabled_at IS NULL
+        ))
+        OR (? = 'member' AND NOT EXISTS (
+            SELECT 1 FROM zeroth_admin_memberships am
+            WHERE am.user_id = u.id AND am.disabled_at IS NULL
+        )))
+   AND (? IS NULL OR u.updated_at < ? OR (u.updated_at = ? AND u.id > ?))
+ ORDER BY u.updated_at DESC, u.id ASC
+ LIMIT ?";
+
 #[cfg(target_arch = "wasm32")]
 async fn list_admin_user_rows(
     db: &worker::d1::D1Database,
     now: i32,
 ) -> worker::Result<Vec<AdminUserRow>> {
-    list_admin_user_rows_for_tenant(db, now, None).await
+    let query = AdminUserListQuery {
+        tenant_id: None,
+        search: None,
+        status: None,
+        role: None,
+        cursor: None,
+        limit: USER_LIST_LIMIT,
+    };
+    list_admin_user_rows_filtered(db, now, &query).await
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn list_admin_user_rows_for_tenant(
+async fn list_admin_user_rows_filtered(
     db: &worker::d1::D1Database,
     now: i32,
-    tenant_id: Option<&str>,
+    query: &AdminUserListQuery,
 ) -> worker::Result<Vec<AdminUserRow>> {
-    let namespace = tenant_id.map(|id| format!("tenant:{id}"));
+    let namespace = query.tenant_id.as_deref().map(|id| format!("tenant:{id}"));
+    let search_pattern = query
+        .search
+        .as_deref()
+        .map(|value| escape_sql_like_pattern(&value.to_lowercase()));
+    let status = query.status.map(|status| match status {
+        AdminUserStatusFilter::Active => "active",
+        AdminUserStatusFilter::Disabled => "disabled",
+    });
+    let role = query.role.map(|role| match role {
+        AdminUserRoleFilter::Admin => "admin",
+        AdminUserRoleFilter::Member => "member",
+    });
+    let cursor_ts = query.cursor.as_ref().map(|(ts, _)| *ts);
+    let cursor_id = query.cursor.as_ref().map(|(_, id)| id.as_str());
+    let limit_plus_one = query.limit.saturating_add(1);
     let args = [
         worker::d1::D1Type::Integer(now),
         d1_optional_text(namespace.as_deref()),
         d1_optional_text(namespace.as_deref()),
-        worker::d1::D1Type::Integer(USER_LIST_LIMIT),
+        d1_optional_text(search_pattern.as_deref()),
+        d1_optional_text(search_pattern.as_deref()),
+        d1_optional_text(search_pattern.as_deref()),
+        d1_optional_text(search_pattern.as_deref()),
+        d1_optional_text(status),
+        d1_optional_text(status),
+        d1_optional_text(status),
+        d1_optional_text(role),
+        d1_optional_text(role),
+        d1_optional_text(role),
+        d1_optional_integer(cursor_ts),
+        d1_optional_integer(cursor_ts),
+        d1_optional_integer(cursor_ts),
+        d1_optional_text(cursor_id),
+        worker::d1::D1Type::Integer(limit_plus_one),
     ];
-    db.prepare(
-        "SELECT u.id, u.primary_email, u.display_name, u.picture_url, u.created_at,
-                u.updated_at, u.disabled_at,
-                (SELECT COUNT(*)
-                   FROM (
-                       SELECT provider_id, provider_subject
-                       FROM zeroth_account_identities
-                       WHERE user_id = u.id
-                       UNION
-                       SELECT provider_id, provider_subject
-                       FROM zeroth_identities
-                       WHERE user_id = u.id
-                   )) AS identity_count,
-                (SELECT COUNT(*)
-                   FROM zeroth_sessions s
-                  WHERE s.user_id = u.id
-                    AND s.revoked_at IS NULL
-                    AND s.expires_at > ?) AS active_session_count,
-                EXISTS (
-                    SELECT 1
-                    FROM (
-                        SELECT provider_id, email, email_verified
-                        FROM zeroth_account_identities
-                        WHERE user_id = u.id
-                        UNION ALL
-                        SELECT li.provider_id, li.email, li.email_verified
-                        FROM zeroth_identities li
-                        WHERE li.user_id = u.id
-                          AND NOT EXISTS (
-                              SELECT 1 FROM zeroth_account_identities ai
-                              WHERE ai.account_namespace = 'global'
-                                AND ai.provider_id = li.provider_id
-                                AND ai.provider_subject = li.provider_subject
-                          )
-                    ) i
-                    WHERE i.email = u.primary_email
-                      AND i.email_verified != 0
-                      AND i.provider_id IN ('google', 'google_workspace', 'apple', 'zeroth', 'magic_link')
-                    LIMIT 1
-                ) AS email_verified,
-                EXISTS (
-                    SELECT 1
-                    FROM zeroth_admin_memberships am
-                    WHERE am.user_id = u.id
-                      AND am.disabled_at IS NULL
-                    LIMIT 1
-                ) AS admin_membership_active
-           FROM zeroth_users u
-          WHERE (? IS NULL OR EXISTS (
-              SELECT 1 FROM zeroth_account_identities ai
-              WHERE ai.user_id = u.id AND ai.account_namespace = ?
-          ))
-          ORDER BY u.updated_at DESC, u.id
-          LIMIT ?",
-    )
-    .bind_refs(&args)?
-    .all()
-    .await?
-    .results::<AdminUserRow>()
+    db.prepare(ADMIN_USER_LIST_QUERY_SQL)
+        .bind_refs(&args)?
+        .all()
+        .await?
+        .results::<AdminUserRow>()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -15187,6 +16051,229 @@ async fn ensure_d1_schema(request: Request, env: Env) -> worker::Result<Response
     })
 }
 
+const D1_CLEANUP_BATCH_LIMIT: i32 = 500;
+const D1_CLEANUP_EPHEMERAL_GRACE_SECONDS: i32 = 3_600;
+const D1_CLEANUP_SESSION_RETENTION_SECONDS: i32 = 7 * 86_400;
+
+#[derive(Clone, Copy, Debug)]
+enum D1CleanupKind {
+    SingleCutoff,
+    DoubleCutoff,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct D1CleanupSpec {
+    table: &'static str,
+    sql: &'static str,
+    kind: D1CleanupKind,
+    retention_seconds: i32,
+}
+
+const D1_CLEANUP_SPECS: &[D1CleanupSpec] = &[
+    D1CleanupSpec {
+        table: "zeroth_auth_transactions",
+        sql: "DELETE FROM zeroth_auth_transactions WHERE rowid IN (SELECT rowid FROM zeroth_auth_transactions WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_auth_codes",
+        sql: "DELETE FROM zeroth_auth_codes WHERE rowid IN (SELECT rowid FROM zeroth_auth_codes WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_magic_links",
+        sql: "DELETE FROM zeroth_magic_links WHERE rowid IN (SELECT rowid FROM zeroth_magic_links WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_password_resets",
+        sql: "DELETE FROM zeroth_password_resets WHERE rowid IN (SELECT rowid FROM zeroth_password_resets WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_passkey_challenges",
+        sql: "DELETE FROM zeroth_passkey_challenges WHERE rowid IN (SELECT rowid FROM zeroth_passkey_challenges WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_wallet_challenges",
+        sql: "DELETE FROM zeroth_wallet_challenges WHERE rowid IN (SELECT rowid FROM zeroth_wallet_challenges WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_rate_limits",
+        sql: "DELETE FROM zeroth_rate_limits WHERE rowid IN (SELECT rowid FROM zeroth_rate_limits WHERE updated_at < ? AND (blocked_until IS NULL OR blocked_until < ?) LIMIT ?)",
+        kind: D1CleanupKind::DoubleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_service_assertions",
+        sql: "DELETE FROM zeroth_service_assertions WHERE rowid IN (SELECT rowid FROM zeroth_service_assertions WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_service_tokens",
+        sql: "DELETE FROM zeroth_service_tokens WHERE rowid IN (SELECT rowid FROM zeroth_service_tokens WHERE expires_at < ? LIMIT ?)",
+        kind: D1CleanupKind::SingleCutoff,
+        retention_seconds: D1_CLEANUP_EPHEMERAL_GRACE_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_sessions",
+        sql: "DELETE FROM zeroth_sessions WHERE rowid IN (SELECT rowid FROM zeroth_sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?) LIMIT ?)",
+        kind: D1CleanupKind::DoubleCutoff,
+        retention_seconds: D1_CLEANUP_SESSION_RETENTION_SECONDS,
+    },
+    D1CleanupSpec {
+        table: "zeroth_refresh_tokens",
+        sql: "DELETE FROM zeroth_refresh_tokens WHERE rowid IN (SELECT rowid FROM zeroth_refresh_tokens WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?) LIMIT ?)",
+        kind: D1CleanupKind::DoubleCutoff,
+        retention_seconds: D1_CLEANUP_SESSION_RETENTION_SECONDS,
+    },
+];
+
+const D1_CLEAR_EXPIRED_CLIENT_SECRETS_SQL: &str = "\
+UPDATE zeroth_clients
+SET previous_secret_hash = NULL, previous_secret_expires_at = NULL
+WHERE previous_secret_expires_at IS NOT NULL AND previous_secret_expires_at <= ?";
+
+fn signing_key_status_from_jwks(
+    active_kid: &str,
+    jwks: &JwksResponse,
+) -> SigningKeyStatusResponse {
+    let previous_kids = jwks
+        .keys
+        .iter()
+        .filter(|key| key.kid != active_kid)
+        .map(|key| key.kid.clone())
+        .collect::<Vec<_>>();
+    SigningKeyStatusResponse {
+        active_kid: active_kid.to_owned(),
+        algorithm: "ES256",
+        previous_kids,
+        total_published_keys: jwks.keys.len(),
+        rotation_hint: "Run 'zeroth signing-key' to generate a new ES256 key, move the current public JWK into JWT_PREVIOUS_PUBLIC_JWKS_JSON, deploy, and remove the old key after the maximum token lifetime.",
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn sweep_expired_d1_state(
+    db: &worker::d1::D1Database,
+    now: i32,
+) -> worker::Result<D1CleanupResponse> {
+    let mut tables = Vec::with_capacity(D1_CLEANUP_SPECS.len());
+    let mut deleted_rows: i64 = 0;
+
+    for spec in D1_CLEANUP_SPECS {
+        if !db_table_exists(db, spec.table).await? {
+            continue;
+        }
+        let cutoff = now.saturating_sub(spec.retention_seconds);
+        let result = match spec.kind {
+            D1CleanupKind::SingleCutoff => {
+                let args = [
+                    worker::d1::D1Type::Integer(cutoff),
+                    worker::d1::D1Type::Integer(D1_CLEANUP_BATCH_LIMIT),
+                ];
+                db.prepare(spec.sql).bind_refs(&args)?.run().await?
+            }
+            D1CleanupKind::DoubleCutoff => {
+                let args = [
+                    worker::d1::D1Type::Integer(cutoff),
+                    worker::d1::D1Type::Integer(cutoff),
+                    worker::d1::D1Type::Integer(D1_CLEANUP_BATCH_LIMIT),
+                ];
+                db.prepare(spec.sql).bind_refs(&args)?.run().await?
+            }
+        };
+        let changes = result
+            .meta()?
+            .and_then(|meta| meta.changes)
+            .unwrap_or(0) as i64;
+        deleted_rows += changes;
+        tables.push(D1CleanupTableSummary {
+            table: spec.table,
+            deleted_rows: changes,
+        });
+    }
+
+    let mut cleared_expired_client_secrets: i64 = 0;
+    if db_table_exists(db, "zeroth_clients").await? {
+        let cols = db
+            .prepare("PRAGMA table_info(zeroth_clients)")
+            .all()
+            .await?
+            .results::<TableColumnRow>()?;
+        if cols.iter().any(|c| c.name == "previous_secret_expires_at") {
+            let args = [worker::d1::D1Type::Integer(now)];
+            let result = db
+                .prepare(D1_CLEAR_EXPIRED_CLIENT_SECRETS_SQL)
+                .bind_refs(&args)?
+                .run()
+                .await?;
+            cleared_expired_client_secrets = result
+                .meta()?
+                .and_then(|meta| meta.changes)
+                .unwrap_or(0) as i64;
+        }
+    }
+
+    Ok(D1CleanupResponse {
+        ok: true,
+        ran_at: now,
+        deleted_rows,
+        cleared_expired_client_secrets,
+        tables,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn cleanup_d1_state(request: Request, env: Env) -> worker::Result<Response> {
+    let url = request.url()?;
+    let config = server_config(&env, &url);
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let mut request = request;
+    if let Err(error) = authorize_admin_write_request(
+        &mut request,
+        &env,
+        &db,
+        &config,
+        now,
+        CSRF_ROUTE_FAMILY_ADMIN,
+        false,
+        "db_cleanup",
+    )
+    .await
+    {
+        return client_management_error_json(&error);
+    }
+
+    let summary = sweep_expired_d1_state(&db, now).await?;
+    record_audit_event(
+        &db,
+        &request,
+        "db.cleanup",
+        None,
+        None,
+        None,
+        serde_json::json!({
+            "deletedRows": summary.deleted_rows,
+            "clearedExpiredClientSecrets": summary.cleared_expired_client_secrets
+        }),
+        now,
+    )
+    .await?;
+
+    json(&summary)
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn d1_schema_status(request: Request, env: Env) -> worker::Result<Response> {
     let url = request.url()?;
@@ -15225,6 +16312,9 @@ async fn d1_schema_status(request: Request, env: Env) -> worker::Result<Response
         0
     };
     let ok = db_schema_status_ok(&tables, &migrations, &compatibility_columns);
+    let signing_keys = signing_material_from_env(&env)
+        .ok()
+        .map(|material| signing_key_status_from_jwks(&material.signing_key.kid, &material.jwks));
 
     let response = DbSchemaStatusResponse {
         ok,
@@ -15233,6 +16323,7 @@ async fn d1_schema_status(request: Request, env: Env) -> worker::Result<Response
         migrations,
         compatibility_columns,
         client_count,
+        signing_keys,
     };
     let status = if response.ok { 200 } else { 503 };
     json_status(&response, status)
@@ -18402,6 +19493,7 @@ fn sessions_response(sessions: &[SessionRow], current_session_id: &str) -> Sessi
                 created_at: session.created_at,
                 expires_at: session.expires_at,
                 last_used_at: session.last_used_at,
+                device_label: session.user_agent.as_deref().map(summarize_user_agent),
                 user_agent: session.user_agent.clone(),
                 current: session.id == current_session_id,
             })
@@ -20212,31 +21304,67 @@ fn magic_link_url(config: &ZerothServerConfig, token: &str) -> worker::Result<St
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn send_magic_link_email(env: &Env, email: &str, link: &str) -> Result<bool, String> {
+async fn send_transactional_email(
+    env: &Env,
+    email: &str,
+    link: &str,
+    content: &MagicLinkEmailContent,
+) -> Result<bool, String> {
     let transport = match magic_link_delivery_transport_from_value(
         binding_value_from_env(env, "MAGIC_LINK_DELIVERY").as_deref(),
     ) {
         Ok(transport) => transport,
         Err(_) => return Ok(false),
     };
+    match transport {
+        MagicLinkDeliveryTransport::CloudflareEmail => {
+            send_magic_link_cloudflare_email(env, email, content).await
+        }
+        MagicLinkDeliveryTransport::Webhook => {
+            send_magic_link_webhook_email(env, email, link, content).await
+        }
+        MagicLinkDeliveryTransport::Resend => {
+            send_magic_link_resend_email(env, email, content).await
+        }
+        MagicLinkDeliveryTransport::MailChannels => {
+            send_magic_link_mailchannels_email(env, email, content).await
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn send_magic_link_email(env: &Env, email: &str, link: &str) -> Result<bool, String> {
     let Some(from) = magic_link_from_env(env) else {
         return Ok(false);
     };
     let content = magic_link_email_content(env, &from, link);
-    match transport {
-        MagicLinkDeliveryTransport::CloudflareEmail => {
-            send_magic_link_cloudflare_email(env, email, &content).await
-        }
-        MagicLinkDeliveryTransport::Webhook => {
-            send_magic_link_webhook_email(env, email, link, &content).await
-        }
-        MagicLinkDeliveryTransport::Resend => {
-            send_magic_link_resend_email(env, email, &content).await
-        }
-        MagicLinkDeliveryTransport::MailChannels => {
-            send_magic_link_mailchannels_email(env, email, &content).await
-        }
-    }
+    send_transactional_email(env, email, link, &content).await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn send_password_reset_email(env: &Env, email: &str, link: &str) -> Result<bool, String> {
+    let Some(from) = magic_link_from_env(env) else {
+        return Ok(false);
+    };
+    let product_name = env_string(env, "PRODUCT_NAME").unwrap_or_else(|| "Zeroth".to_owned());
+    let subject = format!("Reset your {product_name} password");
+    let text = format!(
+        "Reset your {product_name} password:\n\n{link}\n\nThis link expires in 15 minutes. If you did not request a password reset, you can ignore this email."
+    );
+    let html = format!(
+        r#"<p>Reset your {} password:</p><p><a href="{}">{}</a></p><p>This link expires in 15 minutes. If you did not request a password reset, you can ignore this email.</p>"#,
+        html_escape_text(&product_name),
+        html_escape_text(link),
+        html_escape_text(link)
+    );
+    let content = MagicLinkEmailContent {
+        from,
+        product_name,
+        subject,
+        text,
+        html,
+    };
+    send_transactional_email(env, email, link, &content).await
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -21485,6 +22613,9 @@ fn cors_path(path: &str) -> bool {
             | "/password/register"
             | "/password/login"
             | "/password/change"
+            | "/password/reset/request"
+            | "/password/reset/confirm"
+            | "/password/reset/complete"
             | "/wallet/challenge"
             | "/wallet/verify"
             | "/magic-links"
@@ -21512,7 +22643,11 @@ fn cors_method_allowed(path: &str, method: &str) -> bool {
         | "/passkeys/authenticate/options"
         | "/passkeys/authenticate/verify"
         | "/passkeys/authenticate/finish" => method == "POST",
-        "/password/register" | "/password/login" | "/password/change" => method == "POST",
+        "/password/register"
+        | "/password/login"
+        | "/password/change"
+        | "/password/reset/request"
+        | "/password/reset/complete" => method == "POST",
         "/wallet/challenge" | "/wallet/verify" => method == "POST",
         "/magic-links" => method == "POST",
         "/magic-link/confirm" => method == "GET",
@@ -25632,6 +26767,7 @@ mod tests {
                 present: true,
             }],
             client_count: 5,
+            signing_keys: None,
         })
         .unwrap();
 
@@ -31101,5 +32237,275 @@ mod tests {
         assert_eq!(resp.email.as_deref(), Some("alice@example.com"));
         assert_eq!(resp.email_verified, Some(true));
         assert_eq!(resp.roles, vec!["user".to_owned(), "admin".to_owned()]);
+    }
+
+    #[test]
+    fn d1_cleanup_sql_prunes_expired_rows_and_secrets_while_preserving_live_state() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for migration in zeroth_storage::migrations::ALL {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        let now: i32 = 1_780_000_000;
+        let old_ephemeral = now - D1_CLEANUP_EPHEMERAL_GRACE_SECONDS - 60;
+        let old_session = now - D1_CLEANUP_SESSION_RETENTION_SECONDS - 60;
+
+        conn.execute(
+            "INSERT INTO zeroth_users (id, primary_email, created_at, updated_at) VALUES ('usr_1', 'a@example.com', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO zeroth_clients (id, name, confidential, redirect_uris_json, allowed_origins_json, secret_hash, previous_secret_hash, previous_secret_expires_at, created_at, updated_at)
+             VALUES ('cli_expired', 'Expired', 1, '[]', '[]', 'cur', 'old_exp', ?1, 1, 1),
+                    ('cli_active', 'Active', 1, '[]', '[]', 'cur', 'old_live', ?2, 1, 1)",
+            rusqlite::params![now - 10, now + 3600],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO zeroth_password_resets (token_hash, user_id, email, expires_at, created_at)
+             VALUES ('hash_old', 'usr_1', 'a@example.com', ?1, 1),
+                    ('hash_live', 'usr_1', 'a@example.com', ?2, 1)",
+            rusqlite::params![old_ephemeral, now + 600],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO zeroth_rate_limits (scope, subject_hash, bucket_start, count, blocked_until, updated_at)
+             VALUES ('s', 'old', 1, 1, NULL, ?1),
+                    ('s', 'live', 2, 1, ?2, ?1)",
+            rusqlite::params![old_ephemeral, now + 600],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO zeroth_sessions (id, user_id, expires_at, revoked_at, created_at)
+             VALUES ('ses_old', 'usr_1', ?1, NULL, 1),
+                    ('ses_revoked_old', 'usr_1', ?2, ?1, 1),
+                    ('ses_live', 'usr_1', ?2, NULL, 1)",
+            rusqlite::params![old_session, now + 3600],
+        )
+        .unwrap();
+
+        for spec in D1_CLEANUP_SPECS {
+            let cutoff = now.saturating_sub(spec.retention_seconds);
+            match spec.kind {
+                D1CleanupKind::SingleCutoff => {
+                    conn.execute(spec.sql, rusqlite::params![cutoff, D1_CLEANUP_BATCH_LIMIT])
+                        .unwrap();
+                }
+                D1CleanupKind::DoubleCutoff => {
+                    conn.execute(
+                        spec.sql,
+                        rusqlite::params![cutoff, cutoff, D1_CLEANUP_BATCH_LIMIT],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let cleared = conn
+            .execute(D1_CLEAR_EXPIRED_CLIENT_SECRETS_SQL, rusqlite::params![now])
+            .unwrap();
+        assert_eq!(cleared, 1);
+
+        let resets: i64 = conn
+            .query_row("SELECT COUNT(*) FROM zeroth_password_resets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(resets, 1);
+        let rate_limits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM zeroth_rate_limits", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rate_limits, 1);
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM zeroth_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1);
+        let expired_prev: Option<String> = conn
+            .query_row(
+                "SELECT previous_secret_hash FROM zeroth_clients WHERE id = 'cli_expired'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired_prev, None);
+        let live_prev: Option<String> = conn
+            .query_row(
+                "SELECT previous_secret_hash FROM zeroth_clients WHERE id = 'cli_active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_prev.as_deref(), Some("old_live"));
+    }
+
+    #[test]
+    fn signing_key_status_summarizes_active_and_previous_kids() {
+        let jwks = JwksResponse {
+            keys: vec![
+                JwkKey {
+                    kty: "EC".to_owned(),
+                    crv: "P-256".to_owned(),
+                    alg: "ES256".to_owned(),
+                    key_use: "sig".to_owned(),
+                    kid: "kid-2026-11".to_owned(),
+                    x: "x1".to_owned(),
+                    y: "y1".to_owned(),
+                },
+                JwkKey {
+                    kty: "EC".to_owned(),
+                    crv: "P-256".to_owned(),
+                    alg: "ES256".to_owned(),
+                    key_use: "sig".to_owned(),
+                    kid: "kid-2026-08".to_owned(),
+                    x: "x2".to_owned(),
+                    y: "y2".to_owned(),
+                },
+            ],
+        };
+        let status = signing_key_status_from_jwks("kid-2026-11", &jwks);
+        assert_eq!(status.active_kid, "kid-2026-11");
+        assert_eq!(status.algorithm, "ES256");
+        assert_eq!(status.previous_kids, vec!["kid-2026-08".to_owned()]);
+        assert_eq!(status.total_published_keys, 2);
+    }
+
+    #[test]
+    fn password_reset_document_and_confirm_url_are_csp_safe() {
+        let config = ZerothServerConfig {
+            public_base_url: "https://id.example.com".to_owned(),
+            ..ZerothServerConfig::default()
+        };
+        let confirm_url = password_reset_confirm_url(&config, "tok+1/2=").unwrap();
+        assert!(confirm_url.starts_with("https://id.example.com/password/reset/confirm?token="));
+        assert!(!confirm_url.contains("tok+1/2="));
+
+        let html = render_password_reset_document(
+            "<script>bad</script>",
+            "tok_123\" onclick=\"evil()",
+            Some("Too short <img src=x>"),
+        );
+        assert!(html.contains("action=\"/password/reset/complete\""));
+        assert!(html.contains("minlength=\"15\""));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("onclick=\"evil()"));
+        assert!(html.contains("&lt;script&gt;bad&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x&gt;"));
+    }
+
+    #[test]
+    fn admin_user_list_query_supports_server_side_search_filters_and_cursor_pagination() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for migration in zeroth_storage::migrations::ALL {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        let now = 1_780_000_500;
+        for (id, email, name, updated, disabled) in [
+            ("usr_a", "alice@example.com", "Alice Admin", 1000, None::<i32>),
+            ("usr_b", "bob_100%@example.com", "Bob Member", 900, None),
+            ("usr_c", "carol@example.com", "Carol Disabled", 900, Some(850)),
+            ("usr_d", "dave@example.com", "Dave Member", 800, None),
+        ] {
+            conn.execute(
+                "INSERT INTO zeroth_users (id, primary_email, display_name, created_at, updated_at, disabled_at)
+                 VALUES (?1, ?2, ?3, 100, ?4, ?5)",
+                rusqlite::params![id, email, name, updated, disabled],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO zeroth_admin_memberships (user_id, granted_by, created_at, updated_at) VALUES ('usr_a', 'bootstrap', 100, 100)",
+            [],
+        )
+        .unwrap();
+
+        let run_query = |search: Option<&str>,
+                         status: Option<&str>,
+                         role: Option<&str>,
+                         cursor: Option<(i32, &str)>,
+                         limit: i32|
+         -> Vec<(String, i32)> {
+            let pattern = search.map(|s| escape_sql_like_pattern(&s.to_lowercase()));
+            let cursor_ts = cursor.map(|(ts, _)| ts);
+            let cursor_id = cursor.map(|(_, id)| id);
+            let mut stmt = conn.prepare(ADMIN_USER_LIST_QUERY_SQL).unwrap();
+            stmt.query_map(
+                rusqlite::params![
+                    now,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    pattern.as_deref(),
+                    pattern.as_deref(),
+                    pattern.as_deref(),
+                    pattern.as_deref(),
+                    status,
+                    status,
+                    status,
+                    role,
+                    role,
+                    role,
+                    cursor_ts,
+                    cursor_ts,
+                    cursor_ts,
+                    cursor_id,
+                    limit,
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(5)?)),
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+
+        // Page 1 (limit 2): usr_a (1000), usr_b (900)
+        let page1 = run_query(None, None, None, None, 2);
+        assert_eq!(page1, vec![("usr_a".to_owned(), 1000), ("usr_b".to_owned(), 900)]);
+
+        // Cursor roundtrip + Page 2: usr_c (900, tie-broken by id > usr_b), usr_d (800)
+        let encoded = encode_admin_user_cursor(page1[1].1, &page1[1].0);
+        let decoded = decode_admin_user_cursor(&encoded).unwrap();
+        let page2 = run_query(None, None, None, Some((decoded.0, decoded.1.as_str())), 2);
+        assert_eq!(page2, vec![("usr_c".to_owned(), 900), ("usr_d".to_owned(), 800)]);
+
+        // Literal % / _ search escapes SQL wildcards
+        let special = run_query(Some("bob_100%"), None, None, None, 10);
+        assert_eq!(special, vec![("usr_b".to_owned(), 900)]);
+
+        // Status & role filters
+        assert_eq!(run_query(None, Some("disabled"), None, None, 10).len(), 1);
+        assert_eq!(
+            run_query(None, Some("active"), Some("admin"), None, 10),
+            vec![("usr_a".to_owned(), 1000)]
+        );
+        assert_eq!(run_query(None, Some("active"), Some("member"), None, 10).len(), 2);
+
+        // Query param validation
+        let url = url::Url::parse("https://id.example.com/users?status=disabled&role=member&limit=25&search=alice").unwrap();
+        let parsed = parse_admin_user_list_query(&url).unwrap();
+        assert_eq!(parsed.status, Some(AdminUserStatusFilter::Disabled));
+        assert_eq!(parsed.role, Some(AdminUserRoleFilter::Member));
+        assert_eq!(parsed.limit, 25);
+        assert_eq!(parsed.search.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn summarize_user_agent_formats_common_browsers_and_clients() {
+        assert_eq!(
+            summarize_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"),
+            "Safari on macOS"
+        );
+        assert_eq!(
+            summarize_user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/125.0.0.0 Mobile/15E148 Safari/604.1"),
+            "Chrome on iOS"
+        );
+        assert_eq!(
+            summarize_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0"),
+            "Edge on Windows"
+        );
+        assert_eq!(
+            summarize_user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:126.0) Gecko/20100101 Firefox/126.0"),
+            "Firefox on Linux"
+        );
+        assert_eq!(summarize_user_agent("zeroth-cli/0.2.0"), "Zeroth CLI");
+        assert_eq!(summarize_user_agent("curl/8.7.1"), "curl");
+        assert_eq!(summarize_user_agent("   "), "Unknown device");
     }
 }

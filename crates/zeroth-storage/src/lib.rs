@@ -191,6 +191,12 @@ pub mod migrations {
         sql: include_str!("../migrations/0018_session_and_client_lifecycle.sql"),
     };
 
+    pub const PASSWORD_RESETS: Migration = Migration {
+        version: 19,
+        name: "password_resets",
+        sql: include_str!("../migrations/0019_password_resets.sql"),
+    };
+
     pub const ALL: &[Migration] = &[
         INIT,
         PASSKEYS,
@@ -210,6 +216,7 @@ pub mod migrations {
         GOOGLE_DIRECTORY,
         SERVICE_CLIENTS,
         SESSION_AND_CLIENT_LIFECYCLE,
+        PASSWORD_RESETS,
     ];
 }
 
@@ -245,6 +252,7 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "zeroth_service_clients",
     "zeroth_service_assertions",
     "zeroth_service_tokens",
+    "zeroth_password_resets",
 ];
 
 pub mod compatibility {
@@ -585,6 +593,7 @@ mod tests {
                 && *table != "zeroth_tenant_clients"
                 && *table != "zeroth_tenant_audit_readers"
                 && *table != "zeroth_audit_write_guards"
+                && *table != "zeroth_password_resets"
         }) {
             assert!(sql.contains(table), "missing table {table}");
         }

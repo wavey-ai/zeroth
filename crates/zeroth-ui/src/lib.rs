@@ -2563,6 +2563,7 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
         .clone()
         .unwrap_or(config.redirect_uri.clone());
     let password_login_action = endpoint_url(&config, "/password/login");
+    let password_reset_request_action = endpoint_url(&config, "/password/reset/request");
     let magic_link_action = endpoint_url(&config, "/magic-links");
     let wallet_challenge_action = endpoint_url(&config, "/wallet/challenge");
     let wallet_verify_action = endpoint_url(&config, "/wallet/verify");
@@ -2681,6 +2682,18 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                             <button class="zeroth-action zeroth-primary" type="submit">"Sign in"</button>
                         </div>
                     </form>
+                    <details class="zeroth-forgot-password">
+                        <summary class="zeroth-row-meta">"Forgot password?"</summary>
+                        <form id="zeroth-password-reset-request-form" class="zeroth-form" method="post" action=password_reset_request_action>
+                            <div class="zeroth-login-actions">
+                                <div class="zeroth-field">
+                                    <label for="zeroth-reset-email">"Account email"</label>
+                                    <input id="zeroth-reset-email" name="email" type="email" autocomplete="email" placeholder="you@example.com" required=true />
+                                </div>
+                                <button class="zeroth-action" type="submit">"Send reset link"</button>
+                            </div>
+                        </form>
+                    </details>
                 </div>
             </details>
         }
@@ -3194,14 +3207,16 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
 
                         <section id="database" class="zeroth-panel">
                             <div class="zeroth-panel-header">
-                                <h2 class="zeroth-panel-title">"Database"</h2>
+                                <h2 class="zeroth-panel-title">"Database & keys"</h2>
                                 <div class="zeroth-status-row">
                                     <span class="zeroth-status" id="zeroth-db-status">"Unknown"</span>
                                     <span class="zeroth-status" id="zeroth-db-client-count">"0 clients"</span>
                                     <button class="zeroth-action zeroth-primary" id="zeroth-db-ensure" type="button" hidden=true>"Apply migrations"</button>
+                                    <button class="zeroth-action" id="zeroth-db-cleanup" type="button">"Run cleanup"</button>
                                     <button class="zeroth-action" id="zeroth-db-refresh" type="button">"Refresh"</button>
                                 </div>
                             </div>
+                            <div id="zeroth-signing-keys" class="zeroth-panel-body" hidden=true></div>
                             <div class="zeroth-table-scroll"><table class="zeroth-table">
                                 <thead>
                                     <tr>
@@ -3261,17 +3276,18 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                 <button class="zeroth-action" id="zeroth-users-refresh" type="button">"Refresh users"</button>
                             </div>
                             <form class="zeroth-panel-body zeroth-filter-grid" id="zeroth-users-filter-form" role="search">
-                                <div class="zeroth-field"><label for="zeroth-user-search">"Search loaded users"</label><input id="zeroth-user-search" name="search" type="search" placeholder="Name, email, or user ID" /></div>
+                                <div class="zeroth-field"><label for="zeroth-user-search">"Search users"</label><input id="zeroth-user-search" name="search" type="search" placeholder="Name, email, or user ID" /></div>
                                 <div class="zeroth-field"><label for="zeroth-user-tenant">"Tenant"</label><select id="zeroth-user-tenant" name="tenant_id"><option value="">"All tenants"</option>{tenant_options}</select></div>
                                 <div class="zeroth-field"><label for="zeroth-user-status-filter">"Account status"</label><select id="zeroth-user-status-filter" name="status"><option value="">"All statuses"</option><option value="active">"Active"</option><option value="disabled">"Disabled"</option></select></div>
                                 <div class="zeroth-field"><label for="zeroth-user-role-filter">"Deployment role"</label><select id="zeroth-user-role-filter" name="role"><option value="">"All roles"</option><option value="admin">"Administrator"</option><option value="member">"Member"</option></select></div>
                                 <div class="zeroth-field" id="zeroth-user-tenant-access-field" hidden=true><label for="zeroth-user-tenant-access">"Tenant lifecycle access"</label><select id="zeroth-user-tenant-access" name="tenant_access"><option value="">"All lifecycle states"</option><option value="active">"Active membership"</option><option value="inactive">"Inactive"</option><option value="deleted">"Deleted"</option><option value="unprovisioned">"Not provisioned"</option><option value="stale">"Directory stale"</option><option value="unmanaged">"Not managed"</option><option value="tenant_disabled">"Tenant disabled"</option></select></div>
                             </form>
-                            <div class="zeroth-list-summary" id="zeroth-users-summary" role="status">"Showing recently loaded users. Search applies to this list."</div>
+                            <div class="zeroth-list-summary" id="zeroth-users-summary" role="status">"Showing matching deployment users."</div>
                             <div class="zeroth-table-scroll"><table class="zeroth-table">
                                 <thead><tr><th>"User"</th><th>"Account / tenant access"</th><th>"Deployment role"</th><th>"Identities"</th><th>"Sessions"</th><th>"Updated"</th><th>"Manage access"</th></tr></thead>
                                 <tbody id="zeroth-user-rows">{user_rows}</tbody>
                             </table></div>
+                            <div class="zeroth-pagination"><span id="zeroth-users-page-status" role="status">"Page 1"</span><div class="zeroth-actions"><button class="zeroth-action" id="zeroth-users-first" type="button" disabled=true>"First page"</button><button class="zeroth-action" id="zeroth-users-next" type="button" disabled=true>"More users →"</button></div></div>
                         </section>
 
                         <section id="tenants" class="zeroth-panel">
@@ -5004,6 +5020,42 @@ document.addEventListener("submit", async (event) => {
         error: true,
         reauth: body && body.error === "reauth_required"
       });
+    } catch (error) {
+      zerothShowBanner(error instanceof Error ? error.message : "Network error", { error: true });
+    } finally {
+      zerothSetBusy(submitButton, false);
+    }
+    return;
+  }
+
+  if (form.id === "zeroth-password-reset-request-form") {
+    event.preventDefault();
+    zerothShowBanner("");
+    const data = new FormData(form);
+    const email = String(data.get("email") || "").trim();
+    if (!email) {
+      zerothShowBanner("Enter your account email address.", { error: true });
+      return;
+    }
+    zerothSetBusy(submitButton, true, "Sending…");
+    try {
+      const response = await fetch(form.action, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ email })
+      });
+      let body = {};
+      try { body = await response.json(); } catch (_) {}
+      if (response.ok) {
+        form.reset();
+        zerothShowBanner(
+          body.message || "If an account with a password exists for that email, a reset link has been sent.",
+          { error: false }
+        );
+        return;
+      }
+      zerothShowBanner(zerothErrorMessage(body, "Could not request password reset"), { error: true });
     } catch (error) {
       zerothShowBanner(error instanceof Error ? error.message : "Network error", { error: true });
     } finally {
