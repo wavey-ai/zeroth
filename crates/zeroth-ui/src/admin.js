@@ -9,6 +9,7 @@
   const eventsEndpoint = "/events";
   const dbStatusEndpoint = "/__zeroth/db/status";
   const dbEnsureEndpoint = "/__zeroth/db/ensure";
+  const dbCleanupEndpoint = "/__zeroth/db/cleanup";
   const passkeyRegisterOptionsEndpoint = "/passkeys/register/options";
   const passkeyRegisterVerifyEndpoint = "/passkeys/register/verify";
   const passkeyAuthenticateOptionsEndpoint = "/passkeys/authenticate/options";
@@ -40,6 +41,10 @@
   let loadedUsers = [];
   let loadedUsersTenantId = "";
   let usersLoading = false;
+  let userCursor = null;
+  let nextUserCursor = null;
+  let userPage = 1;
+  let userSearchTimer = null;
   let loadedClients = [];
   let loadedTenants = [];
   let eventCursor = null;
@@ -734,12 +739,35 @@
     return parts.join("; ") || "-";
   }
 
+  function renderSigningKeys(keys) {
+    const container = $("zeroth-signing-keys");
+    if (!container) return;
+    if (!keys || !keys.activeKid) {
+      container.hidden = true;
+      container.replaceChildren();
+      return;
+    }
+    container.hidden = false;
+    container.replaceChildren();
+    const title = setText(container, "JWT signing keys", "zeroth-row-title");
+    title.style.marginBottom = "6px";
+    const previous = Array.isArray(keys.previousKids) && keys.previousKids.length > 0
+      ? keys.previousKids.join(", ")
+      : "None (single active key)";
+    setText(container, `Active key: ${keys.activeKid} (${keys.algorithm || "ES256"}) · Published keys: ${keys.totalPublishedKeys || 1}`, "zeroth-row-meta zeroth-code");
+    setText(container, `Previous verification keys: ${previous}`, "zeroth-row-meta zeroth-code");
+    if (keys.rotationHint) {
+      setText(container, keys.rotationHint, "zeroth-row-meta");
+    }
+  }
+
   function renderDbStatus(body) {
     const ok = body && body.ok === true;
     dbStatus.textContent = ok ? "Ready" : "Needs setup";
     dbStatus.className = ok ? "zeroth-status zeroth-status-ok" : "zeroth-status zeroth-status-warn";
     const ensureBtn = $("zeroth-db-ensure");
     if (ensureBtn) ensureBtn.hidden = ok || !body || Object.keys(body).length === 0;
+    renderSigningKeys(body && body.signingKeys);
     setCountLabel(dbClientCount, (body && body.clientCount) || 0, "clients");
     dbStatusRows.replaceChildren();
 
@@ -975,19 +1003,12 @@
     $("zeroth-user-tenant-access-field").hidden = !loadedUsersTenantId;
     userFilterForm.elements.tenant_access.disabled = !loadedUsersTenantId;
     if (usersLoading) return;
-    const search = userFilterForm.elements.search.value.trim().toLowerCase();
-    const state = userFilterForm.elements.status.value;
-    const role = userFilterForm.elements.role.value;
     const lifecycle = loadedUsersTenantId ? userFilterForm.elements.tenant_access.value : "";
-    const selected = loadedUsers.filter((user) => {
-      const searchable = [user.id, user.displayName, user.email].filter(Boolean).join(" ").toLowerCase();
-      return (!search || searchable.includes(search))
-        && (!state || (state === "disabled") === Boolean(user.disabled))
-        && (!role || (role === "admin") === Boolean(user.admin))
-        && (!lifecycle || user.tenantAccess?.state === lifecycle);
-    });
+    const selected = lifecycle
+      ? loadedUsers.filter((user) => user.tenantAccess?.state === lifecycle)
+      : loadedUsers;
     renderUserRows(selected);
-    $("zeroth-users-summary").textContent = `${selected.length} of ${loadedUsers.length} loaded users${loadedUsersTenantId ? ` · Tenant ${loadedUsersTenantId}` : " · All tenants"} · Search applies to this list. Account state is global; tenant lifecycle is separate.`;
+    $("zeroth-users-summary").textContent = `${selected.length} user${selected.length === 1 ? "" : "s"} on page ${userPage}${loadedUsersTenantId ? ` · Tenant ${loadedUsersTenantId}` : " · All tenants"}. Account state is global; tenant lifecycle is separate.`;
   }
 
   async function viewUser(row) {
@@ -1547,19 +1568,57 @@
     return Boolean(body && body.ok);
   }
 
-  async function loadUsers() {
+  function userFilterPath(cursor = null) {
+    const params = new URLSearchParams();
+    const tenant = userFilterForm.elements.tenant_id.value.trim();
+    const search = userFilterForm.elements.search.value.trim();
+    const statusValue = userFilterForm.elements.status.value.trim();
+    const roleValue = userFilterForm.elements.role.value.trim();
+    if (tenant) params.set("tenant_id", tenant);
+    if (search) params.set("search", search);
+    if (statusValue) params.set("status", statusValue);
+    if (roleValue) params.set("role", roleValue);
+    if (cursor) params.set("cursor", cursor);
+    params.set("limit", "50");
+    return `${usersEndpoint}?${params.toString()}`;
+  }
+
+  async function loadUsers(cursor = null) {
     const requestId = ++userRequestId;
     const tenant = userFilterForm.elements.tenant_id.value;
-    usersLoading = true; userRows.setAttribute("aria-busy", "true");
-    if (tenant !== loadedUsersTenantId) { loadedUsers = []; loadedUsersTenantId = tenant; userRows.replaceChildren(); }
+    usersLoading = true;
+    userRows.setAttribute("aria-busy", "true");
+    const nextBtn = $("zeroth-users-next");
+    const firstBtn = $("zeroth-users-first");
+    if (nextBtn) nextBtn.disabled = true;
+    if (tenant !== loadedUsersTenantId || !cursor) {
+      loadedUsers = [];
+      loadedUsersTenantId = tenant;
+      userRows.replaceChildren();
+    }
     $("zeroth-users-summary").textContent = tenant ? `Loading users for tenant ${tenant}…` : "Loading deployment users…";
     try {
-      const body = await api(tenant ? `${usersEndpoint}?tenant_id=${encodeURIComponent(tenant)}` : usersEndpoint);
+      const body = await api(userFilterPath(cursor));
       if (requestId !== userRequestId) return;
-      loadedUsers = body.users || []; loadedUsersTenantId = tenant;
-      usersLoading = false; applyUserFilters(); status.textContent = "Connected";
+      userCursor = cursor;
+      userPage = cursor ? userPage + 1 : 1;
+      nextUserCursor = body.hasMore ? body.nextCursor || null : null;
+      loadedUsers = body.users || [];
+      loadedUsersTenantId = tenant;
+      usersLoading = false;
+      applyUserFilters();
+      if (nextBtn) nextBtn.disabled = !nextUserCursor;
+      if (firstBtn) firstBtn.disabled = !userCursor;
+      const pageStatus = $("zeroth-users-page-status");
+      if (pageStatus) {
+        pageStatus.textContent = `Page ${userPage} · ${loadedUsers.length} users${nextUserCursor ? " · More users available" : " · End of matching users"}`;
+      }
+      status.textContent = "Connected";
     } catch (error) {
-      if (requestId === userRequestId) $("zeroth-users-summary").textContent = "Could not load users for the selected scope. Refresh users to try again.";
+      if (requestId === userRequestId) {
+        if (nextBtn) nextBtn.disabled = !nextUserCursor;
+        $("zeroth-users-summary").textContent = "Could not load users for the selected scope. Refresh users to try again.";
+      }
       throw error;
     } finally {
       if (requestId === userRequestId) { usersLoading = false; userRows.setAttribute("aria-busy", "false"); }
@@ -1599,6 +1658,25 @@
     await loadServiceClients().catch((error) => {
       if (window.location.hash === "#service-clients" || document.querySelector("[data-zeroth-default-section='#service-clients']")) setMessage(error.message, true);
     });
+  }
+
+  async function runDbCleanup() {
+    const confirmed = await openConfirmDialog({
+      title: "Run expired state cleanup?",
+      message: "Prune expired auth transactions, codes, challenges, magic links, password resets, rate limits, old revoked sessions/tokens, and expired rotated client secrets.",
+      confirmLabel: "Run cleanup",
+      danger: false
+    });
+    if (!confirmed) return;
+    const button = $("zeroth-db-cleanup");
+    setButtonBusy(button, true, "Cleaning…");
+    try {
+      const result = await api(dbCleanupEndpoint, { method: "POST" });
+      setMessage(`Cleanup completed: deleted ${result.deletedRows || 0} expired row(s) and cleared ${result.clearedExpiredClientSecrets || 0} expired rotated secret(s).`);
+      await loadDbStatus();
+    } finally {
+      setButtonBusy(button, false);
+    }
   }
 
   async function ensureDbSchema() {
@@ -1856,6 +1934,13 @@
     });
   }
 
+  const dbCleanupBtn = $("zeroth-db-cleanup");
+  if (dbCleanupBtn) {
+    dbCleanupBtn.addEventListener("click", () => {
+      runDbCleanup().catch((error) => setMessage(error.message, true));
+    });
+  }
+
   $("zeroth-db-refresh").addEventListener("click", () => {
     loadDbStatus().catch((error) => setMessage(error.message, true));
   });
@@ -1971,9 +2056,30 @@
       window.location.hash = "events"; loadEvents().catch((error) => setMessage(error.message, true));
     }
   });
-  userFilterForm.addEventListener("submit", (event) => event.preventDefault());
-  for (const name of ["search", "status", "role", "tenant_access"]) userFilterForm.elements[name].addEventListener("input", applyUserFilters);
-  userFilterForm.elements.tenant_id.addEventListener("change", () => loadUsers().catch((error) => setMessage(error.message, true)));
+  userFilterForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    loadUsers(null).catch((error) => setMessage(error.message, true));
+  });
+  userFilterForm.elements.search.addEventListener("input", () => {
+    if (userSearchTimer !== null) window.clearTimeout(userSearchTimer);
+    userSearchTimer = window.setTimeout(() => {
+      loadUsers(null).catch((error) => setMessage(error.message, true));
+    }, 250);
+  });
+  for (const name of ["tenant_id", "status", "role"]) {
+    userFilterForm.elements[name].addEventListener("change", () => loadUsers(null).catch((error) => setMessage(error.message, true)));
+  }
+  userFilterForm.elements.tenant_access.addEventListener("change", applyUserFilters);
+  const usersFirstBtn = $("zeroth-users-first");
+  if (usersFirstBtn) {
+    usersFirstBtn.addEventListener("click", () => loadUsers(null).catch((error) => setMessage(error.message, true)));
+  }
+  const usersNextBtn = $("zeroth-users-next");
+  if (usersNextBtn) {
+    usersNextBtn.addEventListener("click", () => {
+      if (nextUserCursor) loadUsers(nextUserCursor).catch((error) => setMessage(error.message, true));
+    });
+  }
   $("zeroth-events-next").addEventListener("click", () => { if (nextEventCursor) loadEvents(nextEventCursor).catch((error) => setMessage(error.message, true)); });
   $("zeroth-events-latest").addEventListener("click", () => loadEvents(null, true).catch((error) => setMessage(error.message, true)));
   $("zeroth-events-export").addEventListener("click", () => exportEvents().catch((error) => setMessage(error.message, true)));

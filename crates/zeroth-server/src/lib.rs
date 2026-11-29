@@ -455,6 +455,26 @@ pub const ROUTES: &[Route] = &[
     },
     Route {
         method: "POST",
+        path: "/password/reset/request",
+    },
+    Route {
+        method: "OPTIONS",
+        path: "/password/reset/request",
+    },
+    Route {
+        method: "GET",
+        path: "/password/reset/confirm",
+    },
+    Route {
+        method: "POST",
+        path: "/password/reset/complete",
+    },
+    Route {
+        method: "OPTIONS",
+        path: "/password/reset/complete",
+    },
+    Route {
+        method: "POST",
         path: "/wallet/challenge",
     },
     Route {
@@ -536,6 +556,10 @@ pub const ROUTES: &[Route] = &[
     Route {
         method: "POST",
         path: "/__zeroth/db/ensure",
+    },
+    Route {
+        method: "POST",
+        path: "/__zeroth/db/cleanup",
     },
 ];
 
