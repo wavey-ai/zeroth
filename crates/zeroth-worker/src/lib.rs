@@ -11215,10 +11215,9 @@ fn provider_ui_rows(
             identities,
         ),
     ];
-    // Keep Google visible in the YL login surface even before its secret is configured.
     providers.retain(|provider| {
         (!is_enterprise_provider(&provider.id) || provider_client_id_configured(env, &provider.id))
-            && (!provider_disabled(env, &provider.id) || provider.id == well_known::GOOGLE)
+            && !provider_disabled(env, &provider.id)
     });
     for provider in &mut providers {
         provider.enabled = actions_enabled && provider_configured_for_login(env, &provider.id);
