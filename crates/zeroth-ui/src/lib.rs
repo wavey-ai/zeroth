@@ -559,6 +559,14 @@ textarea:focus-visible {
   box-shadow: 0 8px 18px rgba(31, 35, 40, 0.16);
 }
 
+.zeroth-mark-img {
+  display: block;
+  background: transparent !important;
+  box-shadow: none !important;
+  object-fit: contain;
+  padding: 2px;
+}
+
 .zeroth-hidden {
   display: none !important;
 }
@@ -2499,6 +2507,8 @@ pub struct TenantAdminUi {
 pub struct ClientsAdminUiState {
     pub issuer_base_url: String,
     pub product_name: String,
+    pub brand_icon: Option<String>,
+    pub subtitle: Option<String>,
     pub admin_login_url: String,
     pub csrf_token: Option<String>,
     pub clients: Vec<ClientAdminUi>,
@@ -2518,6 +2528,8 @@ impl ClientsAdminUiState {
         Self {
             issuer_base_url,
             product_name: "Zeroth".to_owned(),
+            brand_icon: None,
+            subtitle: None,
             admin_login_url,
             csrf_token: None,
             clients: Vec::new(),
@@ -2533,6 +2545,16 @@ impl ClientsAdminUiState {
 
     pub fn with_product_name(mut self, product_name: impl Into<String>) -> Self {
         self.product_name = product_name.into();
+        self
+    }
+
+    pub fn with_brand_icon(mut self, brand_icon: Option<String>) -> Self {
+        self.brand_icon = brand_icon;
+        self
+    }
+
+    pub fn with_subtitle(mut self, subtitle: Option<String>) -> Self {
+        self.subtitle = subtitle;
         self
     }
 
@@ -3134,15 +3156,28 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
         }
     });
 
+    let sidebar_brand_icon = theme.brand_icon.clone();
+    let sidebar_brand_subtitle = theme
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| "Identity".to_owned());
+
     view! {
         <div class=shell_class>
             <a class="zeroth-skip-link" href="#zeroth-main">"Skip to main content"</a>
             <aside class="zeroth-sidebar">
                 <div class="zeroth-brand">
-                    <span class="zeroth-mark">"Z"</span>
+                    {match sidebar_brand_icon {
+                        Some(src) => view! {
+                            <img class="zeroth-mark zeroth-mark-img" src=src alt="" />
+                        }.into_any(),
+                        None => view! {
+                            <span class="zeroth-mark">"Z"</span>
+                        }.into_any(),
+                    }}
                     <span class="zeroth-brand-text">
                         <span class="zeroth-brand-name">{product_name.clone()}</span>
-                        <span class="zeroth-brand-subtitle">"Identity"</span>
+                        <span class="zeroth-brand-subtitle">{sidebar_brand_subtitle}</span>
                     </span>
                 </div>
                 <nav class=signed_out_nav_class aria-label="Sign in sections" data-zeroth-section-nav="true" data-zeroth-default-section="#login">
@@ -3439,6 +3474,8 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
     let ClientsAdminUiState {
         issuer_base_url,
         product_name,
+        brand_icon,
+        subtitle,
         admin_login_url,
         csrf_token,
         clients,
@@ -3503,10 +3540,19 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
             <a class="zeroth-skip-link" href="#zeroth-main">"Skip to main content"</a>
             <aside class="zeroth-sidebar">
                 <div class="zeroth-brand">
-                    <span class="zeroth-mark">"Z"</span>
+                    {match brand_icon {
+                        Some(src) => view! {
+                            <img class="zeroth-mark zeroth-mark-img" src=src alt="" />
+                        }.into_any(),
+                        None => view! {
+                            <span class="zeroth-mark">"Z"</span>
+                        }.into_any(),
+                    }}
                     <span class="zeroth-brand-text">
                         <span class="zeroth-brand-name">{product_name.clone()}</span>
-                        <span class="zeroth-brand-subtitle">"Identity administration"</span>
+                        <span class="zeroth-brand-subtitle">
+                            {subtitle.unwrap_or_else(|| "Identity administration".to_owned())}
+                        </span>
                     </span>
                 </div>
                 <nav class="zeroth-nav" aria-label="Management sections" data-zeroth-section-nav="true" data-zeroth-tabs="true" data-zeroth-default-section=initial_section>
@@ -6582,6 +6628,9 @@ mod tests {
         assert!(doc.contains("zeroth-magic-code"));
         assert!(!doc.contains("zeroth-more-options"));
         assert!(!doc.contains("Connect wallet"));
+        assert!(!doc.contains(r#"<span class="zeroth-mark">Z</span>"#));
+        assert!(!doc.contains(r#"<span class="zeroth-brand-subtitle">Identity</span>"#));
+        assert!(doc.contains("zeroth-mark-img"));
     }
 
     fn query(url: &Url, key: &str) -> Option<String> {
