@@ -236,6 +236,9 @@ const PASSWORD_PEPPER_PREVIOUS_ENV: &str = "PASSWORD_PEPPER_PREVIOUS";
 const PASSWORD_PEPPER_PREVIOUS_ID_ENV: &str = "PASSWORD_PEPPER_PREVIOUS_ID";
 const RATE_LIMIT_KEY_ENV: &str = "RATE_LIMIT_KEY";
 const CSRF_SECRET_ENV: &str = "CSRF_SECRET";
+const HEADLESS_API_SECRET_ENV: &str = "HEADLESS_API_SECRET";
+const HEADLESS_SIGNATURE_MAX_SKEW_SECONDS: i64 = 300;
+const HEADLESS_BODY_LIMIT_BYTES: usize = 16 * 1024;
 const PASSWORD_PBKDF2_ALG: &str = PASSWORD_SCHEME_PBKDF2_SHA256;
 const PASSWORD_DUMMY_SALT: &str = "f1a2c3d4e5b60718293a4b5c6d7e8f90";
 const PASSWORD_DUMMY_HASH: &str =
@@ -2916,6 +2919,50 @@ struct MagicLinkPollRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
+struct HeadlessMagicLinkRequest {
+    email: String,
+    #[serde(alias = "client_id")]
+    client_id: String,
+    #[serde(alias = "confirm_url_base")]
+    confirm_url_base: String,
+    #[serde(default, alias = "return_to")]
+    return_to: Option<String>,
+    #[serde(default, alias = "client_ip")]
+    client_ip: Option<String>,
+    #[serde(default, alias = "user_agent")]
+    user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+struct HeadlessMagicLinkConsumeRequest {
+    token: String,
+    #[serde(default, alias = "poll_token")]
+    poll_token: Option<String>,
+    #[serde(default, alias = "client_ip")]
+    client_ip: Option<String>,
+    #[serde(default, alias = "user_agent")]
+    user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+struct HeadlessMagicLinkPollRequest {
+    #[serde(alias = "poll_token")]
+    poll_token: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, alias = "client_ip")]
+    client_ip: Option<String>,
+    #[serde(default, alias = "user_agent")]
+    user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct WalletChallengeRequest {
     address: String,
     #[serde(alias = "chain_id")]
@@ -4025,6 +4072,15 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         (Method::Get, "/magic-link/confirm") => magic_link_confirm(request, env).await,
         (Method::Post, "/magic-links/consume") => magic_link_consume(request, env).await,
         (Method::Post, "/magic-links/poll") => magic_link_poll(request, env).await,
+        (Method::Post, "/v1/headless/magic-links/request") => {
+            headless_magic_link_request(request, env).await
+        }
+        (Method::Post, "/v1/headless/magic-links/consume") => {
+            headless_magic_link_consume(request, env).await
+        }
+        (Method::Post, "/v1/headless/magic-links/poll") => {
+            headless_magic_link_poll(request, env).await
+        }
         (Method::Get, "/validate") => validate(request, env).await,
         (Method::Get | Method::Post, "/logout") => logout(request, env).await,
         _ if known_route_path(route_path) => json_status(
@@ -9510,6 +9566,860 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
     with_set_cookie(response, &clear_magic_link_poll_binding_cookie())
 }
 
+#[derive(Clone)]
+struct HeadlessApiSecret([u8; 32]);
+
+#[cfg(target_arch = "wasm32")]
+fn headless_api_secret_from_env(env: &Env) -> Result<Option<HeadlessApiSecret>, String> {
+    let Some(value) = binding_value_from_env(env, HEADLESS_API_SECRET_ENV) else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(trimmed).map_err(|error| {
+        format!("{HEADLESS_API_SECRET_ENV} must be base64url without padding: {error}")
+    })?;
+    let bytes: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("{HEADLESS_API_SECRET_ENV} must decode to exactly 32 bytes"))?;
+    Ok(Some(HeadlessApiSecret(bytes)))
+}
+
+fn compute_headless_signature(
+    secret: &[u8; 32],
+    timestamp: i64,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> String {
+    use hmac::{Hmac, Mac};
+
+    type HmacSha256 = Hmac<Sha256>;
+    let body_hash = bytes_to_hex(&Sha256::digest(body));
+    let canonical = format!(
+        "{timestamp}\n{}\n{path}\n{body_hash}",
+        method.to_ascii_uppercase()
+    );
+    let mut mac =
+        HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts arbitrary-length keys");
+    mac.update(canonical.as_bytes());
+    bytes_to_hex(&mac.finalize().into_bytes())
+}
+
+fn verify_headless_signature(
+    secret: &[u8; 32],
+    timestamp_header: &str,
+    signature_header: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<(), &'static str> {
+    let timestamp = timestamp_header
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| "invalid X-Zeroth-Timestamp header")?;
+    let skew = now.saturating_sub(timestamp).abs();
+    if skew > HEADLESS_SIGNATURE_MAX_SKEW_SECONDS {
+        return Err("request timestamp is outside the allowed replay window");
+    }
+    let provided = signature_header.trim().to_ascii_lowercase();
+    if provided.len() != 64 || !provided.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid X-Zeroth-Signature header format");
+    }
+    let expected = compute_headless_signature(secret, timestamp, method, path, body);
+    if !constant_time_eq(&expected, &provided) {
+        return Err("request signature verification failed");
+    }
+    Ok(())
+}
+
+fn validate_headless_confirm_url(
+    raw: &str,
+    allowed_origins: &[String],
+    public_base_url: &str,
+) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|_| "confirmUrlBase must be a valid absolute URL".to_owned())?;
+    let scheme = parsed.scheme();
+    let is_local_http = scheme == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1")
+        );
+    if scheme != "https" && !is_local_http {
+        return Err("confirmUrlBase must use https".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("confirmUrlBase must not contain credentials".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("confirmUrlBase must not contain a query string or fragment".to_owned());
+    }
+    let origin = parsed.origin().ascii_serialization();
+    let public_origin = url::Url::parse(public_base_url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization());
+    let allowed = allowed_origins
+        .iter()
+        .any(|candidate| candidate.trim_end_matches('/') == origin)
+        || public_origin.as_deref() == Some(origin.as_str());
+    if !allowed {
+        return Err(format!(
+            "confirmUrlBase origin {origin} is not registered in client allowed_origins"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn headless_magic_link_url(confirm_base: &url::Url, token: &str) -> String {
+    let mut url = confirm_base.clone();
+    url.query_pairs_mut().append_pair("token", token);
+    url.to_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn headless_user_payload(user: &UserRow, fallback_email: &str) -> serde_json::Value {
+    serde_json::json!({
+        "sub": user.id,
+        "email": user.primary_email.as_deref().unwrap_or(fallback_email),
+        "emailVerified": true,
+        "displayName": user.display_name,
+        "picture": user.picture_url,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn authenticate_headless_request(
+    request: &mut Request,
+    env: &Env,
+    path: &str,
+    now: i32,
+) -> worker::Result<Result<Vec<u8>, Response>> {
+    let secret = match headless_api_secret_from_env(env) {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            return Ok(Err(oauth_error_json(
+                "headless_api_disabled",
+                "headless API is not enabled on this deployment",
+                503,
+            )?));
+        }
+        Err(error) => {
+            return Ok(Err(oauth_error_json("server_error", &error, 500)?));
+        }
+    };
+    let Some(timestamp_header) = request_header(request, "X-Zeroth-Timestamp")? else {
+        return Ok(Err(oauth_error_json(
+            "invalid_signature",
+            "missing X-Zeroth-Timestamp header",
+            401,
+        )?));
+    };
+    let Some(signature_header) = request_header(request, "X-Zeroth-Signature")? else {
+        return Ok(Err(oauth_error_json(
+            "invalid_signature",
+            "missing X-Zeroth-Signature header",
+            401,
+        )?));
+    };
+    let body = request
+        .bytes()
+        .await
+        .map_err(|error| worker_error(format!("failed to read request body: {error}")))?;
+    if body.len() > HEADLESS_BODY_LIMIT_BYTES {
+        return Ok(Err(oauth_error_json(
+            "invalid_request",
+            "request body exceeds maximum size",
+            413,
+        )?));
+    }
+    let method = request.method().to_string();
+    if let Err(error) = verify_headless_signature(
+        &secret.0,
+        &timestamp_header,
+        &signature_header,
+        &method,
+        path,
+        &body,
+        i64::from(now),
+    ) {
+        return Ok(Err(oauth_error_json("invalid_signature", error, 401)?));
+    }
+    Ok(Ok(body))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::Result<Response> {
+    let url = request.url()?;
+    let config = server_config(&env, &url);
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let raw_body = match authenticate_headless_request(
+        &mut request,
+        &env,
+        "/v1/headless/magic-links/request",
+        now,
+    )
+    .await?
+    {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
+    };
+    let body: HeadlessMagicLinkRequest = match serde_json::from_slice(&raw_body) {
+        Ok(body) => body,
+        Err(error) => {
+            return oauth_error_json("invalid_request", &format!("invalid JSON body: {error}"), 400)
+        }
+    };
+    let email = match validate_local_auth_email(&body.email) {
+        Ok(email) => email,
+        Err(error) => return oauth_error_json("invalid_request", error, 400),
+    };
+    let client = match global_local_auth_client(&db, body.client_id.trim()).await? {
+        Ok(client) => client,
+        Err(error) => return oauth_error_json("invalid_request", error, 400),
+    };
+    let confirm_base = match validate_headless_confirm_url(
+        &body.confirm_url_base,
+        &client.allowed_origins,
+        &config.public_base_url,
+    ) {
+        Ok(parsed) => parsed,
+        Err(error) => return oauth_error_json("invalid_request", &error, 400),
+    };
+    let return_to = match body
+        .return_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => {
+            let parsed = match validate_headless_confirm_url(
+                raw,
+                &client.allowed_origins,
+                &config.public_base_url,
+            ) {
+                Ok(parsed) => parsed,
+                Err(_) => return oauth_error_json("invalid_request", "returnTo origin is not allowed", 400),
+            };
+            parsed.to_string()
+        }
+        None => format!("{}/", confirm_base.origin().ascii_serialization()),
+    };
+
+    let rate_limit_key = rate_limit_key_from_env(&env).map_err(worker_error)?;
+    let ip = body
+        .client_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or(rate_limit_request_ip(&request)?)
+        .unwrap_or_else(|| "missing".to_owned());
+    let rate_limit_subjects = [
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_REQUEST_IP,
+                window_seconds: 60 * 60,
+                max_attempts: 50,
+            },
+            ip.as_str(),
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_REQUEST_EMAIL,
+                window_seconds: 60 * 60,
+                max_attempts: 20,
+            },
+            email.as_str(),
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_REQUEST_CLIENT,
+                window_seconds: 60 * 60,
+                max_attempts: 100,
+            },
+            client.id.0.as_str(),
+        ),
+    ];
+    if let Some(blocked) =
+        rate_limit_check_subjects(&db, &rate_limit_key, now, &rate_limit_subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &rate_limit_subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+
+    cleanup_expired_magic_links(&db, now).await?;
+    let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let policy_ok = validate_local_auth_client_email_policy(&client, &email, true).is_ok();
+    let (user, ambiguous_email) = match get_user_by_verified_email(&db, &email).await? {
+        Ok(user) => (user, false),
+        Err(_) => (None, true),
+    };
+    let user_id = user.as_ref().map(|user| user.id.clone());
+    let token = random_token()?;
+    let token_hash = hash_secret(&token);
+    let poll_token = random_token()?;
+    let poll_token_hash = hash_secret(&poll_token);
+    let account_allowed = !ambiguous_email
+        && (user.as_ref().is_some_and(|user| user.disabled_at.is_none())
+            || (user.is_none() && allow_signup));
+    if !policy_ok || !account_allowed {
+        record_audit_event(
+            &db,
+            &request,
+            "magic_link.issue.suppressed",
+            user_id.as_deref(),
+            Some(&client.id.0),
+            Some(LOCAL_AUTH_PROVIDER_ID),
+            serde_json::json!({
+                "headless": true,
+                "reason": if policy_ok { "account_missing_or_disabled" } else { "policy_denied" }
+            }),
+            now,
+        )
+        .await?;
+        return json_status(
+            &serde_json::json!({
+                "ok": true,
+                "message": PUBLIC_LOCAL_AUTH_RESPONSE_MESSAGE,
+                "pollToken": poll_token,
+                "expiresInSeconds": MAGIC_LINK_TTL_SECONDS,
+            }),
+            202,
+        );
+    }
+
+    let verification_code = generate_magic_link_verification_code()?;
+    let verification_code_hash =
+        hash_magic_link_verification_code(&poll_token_hash, &verification_code);
+    let ip_hash = (!ip.is_empty() && ip != "missing").then(|| hash_secret(&ip));
+    let user_agent = body
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(256).collect::<String>());
+
+    put_magic_link(
+        &db,
+        &token_hash,
+        &poll_token_hash,
+        &verification_code_hash,
+        &email,
+        user_id.as_deref(),
+        &client.id.0,
+        &return_to,
+        now,
+        user_agent.as_deref(),
+        ip_hash.as_deref(),
+    )
+    .await?;
+    let link = headless_magic_link_url(&confirm_base, &token);
+    let sent = match send_magic_link_email(&env, &email, &link, &verification_code).await {
+        Ok(sent) => sent,
+        Err(error) => {
+            let error_class = classify_magic_link_email_error(&error);
+            record_audit_event(
+                &db,
+                &request,
+                "magic_link.email.failed",
+                user_id.as_deref(),
+                Some(&client.id.0),
+                Some(LOCAL_AUTH_PROVIDER_ID),
+                magic_link_email_failed_details(error_class, &error),
+                now,
+            )
+            .await?;
+            false
+        }
+    };
+    record_audit_event(
+        &db,
+        &request,
+        "magic_link.issue",
+        user_id.as_deref(),
+        Some(&client.id.0),
+        Some(LOCAL_AUTH_PROVIDER_ID),
+        serde_json::json!({ "sent": sent, "headless": true }),
+        now,
+    )
+    .await?;
+    json_status(
+        &serde_json::json!({
+            "ok": true,
+            "message": PUBLIC_LOCAL_AUTH_RESPONSE_MESSAGE,
+            "pollToken": poll_token,
+            "expiresInSeconds": MAGIC_LINK_TTL_SECONDS,
+        }),
+        202,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn headless_magic_link_consume(mut request: Request, env: Env) -> worker::Result<Response> {
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let raw_body = match authenticate_headless_request(
+        &mut request,
+        &env,
+        "/v1/headless/magic-links/consume",
+        now,
+    )
+    .await?
+    {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
+    };
+    let body: HeadlessMagicLinkConsumeRequest = match serde_json::from_slice(&raw_body) {
+        Ok(body) => body,
+        Err(error) => {
+            return oauth_error_json("invalid_request", &format!("invalid JSON body: {error}"), 400)
+        }
+    };
+    let token = body.token.trim();
+    if token.is_empty() {
+        return oauth_error_json("invalid_request", "missing magic link token", 400);
+    }
+    let token_hash = hash_secret(token);
+    let rate_limit_key = rate_limit_key_from_env(&env).map_err(worker_error)?;
+    let ip = body
+        .client_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or(rate_limit_request_ip(&request)?)
+        .unwrap_or_else(|| "missing".to_owned());
+    let rate_limit_subjects = [
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CONSUME_IP,
+                window_seconds: 15 * 60,
+                max_attempts: 20,
+            },
+            ip.as_str(),
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CONSUME_TOKEN,
+                window_seconds: 15 * 60,
+                max_attempts: 10,
+            },
+            rate_limit_token_subject(&token_hash),
+        ),
+    ];
+    if let Some(blocked) =
+        rate_limit_check_subjects(&db, &rate_limit_key, now, &rate_limit_subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &rate_limit_subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    let Some(row) = get_magic_link(&db, &token_hash).await? else {
+        return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
+    };
+    if let Err(error) = validate_magic_link(&row, now) {
+        return oauth_error_json("invalid_request", error, 400);
+    }
+    let client = match global_local_auth_client(&db, &row.client_id).await? {
+        Ok(client) => client,
+        Err(error) => return oauth_error_json("invalid_request", error, 403),
+    };
+    if let Err(error) = validate_local_auth_client_email_policy(&client, &row.email, true) {
+        return oauth_error_json(&error.code, &error.description, 403);
+    }
+    let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let (user_id, user_created) = match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
+        Ok(user) => user,
+        Err(error) => return oauth_error_json("invalid_grant", error, 400),
+    };
+    let Some(user) = get_user(&db, &user_id).await? else {
+        return oauth_error_json("invalid_grant", "user not found", 400);
+    };
+    if user.disabled_at.is_some() {
+        return oauth_error_json("invalid_request", "user is disabled", 403);
+    }
+    // Only mark same_browser = 1 when the consuming browser also holds the exact
+    // HttpOnly pollToken issued to the browser that requested this magic link.
+    let same_browser = match (
+        row.poll_token_hash.as_deref(),
+        body.poll_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    ) {
+        (Some(expected_hash), Some(provided_poll_token)) => {
+            constant_time_eq(&hash_secret(provided_poll_token), expected_hash)
+        }
+        _ => false,
+    };
+    let session_id = format!("sess_{}", random_token()?);
+    if !consume_magic_link(&db, &token_hash, &user_id, &session_id, same_browser, now).await? {
+        return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
+    }
+    if user_created {
+        record_audit_event(
+            &db,
+            &request,
+            "magic_link.signup",
+            Some(&user_id),
+            Some(&row.client_id),
+            Some(LOCAL_AUTH_PROVIDER_ID),
+            serde_json::json!({ "headless": true }),
+            now,
+        )
+        .await?;
+    }
+    upsert_local_auth_identity(&db, &user_id, &row.email, None, "magic_link", now).await?;
+    let issue = issue_local_auth_session_with_id(
+        &request,
+        &db,
+        &row.client_id,
+        &user_id,
+        session_id,
+        &row.return_to,
+        "session.login",
+        "magic_link",
+        now,
+    )
+    .await?;
+    json_status(
+        &serde_json::json!({
+            "ok": true,
+            "sameBrowser": same_browser,
+            "sessionId": issue.session_id,
+            "returnTo": issue.return_to,
+            "user": headless_user_payload(&user, &row.email),
+        }),
+        200,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Result<Response> {
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let raw_body = match authenticate_headless_request(
+        &mut request,
+        &env,
+        "/v1/headless/magic-links/poll",
+        now,
+    )
+    .await?
+    {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
+    };
+    let body: HeadlessMagicLinkPollRequest = match serde_json::from_slice(&raw_body) {
+        Ok(body) => body,
+        Err(error) => {
+            return oauth_error_json("invalid_request", &format!("invalid JSON body: {error}"), 400)
+        }
+    };
+    let poll_token = body.poll_token.trim();
+    if poll_token.is_empty() {
+        return oauth_error_json("invalid_request", "missing poll token", 400);
+    }
+    let ip = body
+        .client_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or(rate_limit_request_ip(&request)?)
+        .unwrap_or_else(|| "missing".to_owned());
+    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+        let subjects = [rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP,
+                window_seconds: 5 * 60,
+                max_attempts: 240,
+            },
+            ip.as_str(),
+        )];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+    }
+    let poll_token_hash = hash_secret(poll_token);
+    let args = [worker::d1::D1Type::Text(&poll_token_hash)];
+    let row = db
+        .prepare(
+            "SELECT token_hash, poll_token_hash, email, user_id, client_id, return_to,
+                    created_at, expires_at, consumed_at, consumed_session_id, ip_hash, user_agent,
+                    verification_code_hash, verification_attempts, same_browser
+             FROM zeroth_magic_links WHERE poll_token_hash = ? LIMIT 1",
+        )
+        .bind_refs(&args)?
+        .first::<MagicLinkRow>(None)
+        .await?;
+    let Some(row) = row else {
+        return json_status(&serde_json::json!({"status": "not_found"}), 404);
+    };
+    if row.expires_at <= now {
+        return json_status(&serde_json::json!({"status": "expired"}), 200);
+    }
+
+    let submitted_code = body
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if let Some(raw_code) = submitted_code {
+        if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+            let subjects = [rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP,
+                    window_seconds: 15 * 60,
+                    max_attempts: 20,
+                },
+                ip.as_str(),
+            )];
+            if let Some(blocked) =
+                rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+            {
+                return rate_limit_error_json(blocked.retry_after_seconds);
+            }
+            if let Some(blocked) =
+                rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+            {
+                return rate_limit_error_json(blocked.retry_after_seconds);
+            }
+        }
+        let Some(expected_hash) = row.verification_code_hash.as_deref() else {
+            invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
+            return json_status(
+                &serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Verification code is no longer valid. Request a new sign-in link.",
+                    "status": "locked",
+                }),
+                403,
+            );
+        };
+        if !increment_magic_link_verification_attempts(
+            &db,
+            &poll_token_hash,
+            MAGIC_LINK_CODE_MAX_ATTEMPTS,
+            now,
+        )
+        .await?
+        {
+            invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
+            return json_status(
+                &serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Too many invalid verification codes. Request a new sign-in link.",
+                    "status": "locked",
+                }),
+                403,
+            );
+        }
+        if !verify_magic_link_code_hash(&poll_token_hash, raw_code, expected_hash) {
+            let attempts_used = row.verification_attempts.saturating_add(1);
+            if attempts_used >= MAGIC_LINK_CODE_MAX_ATTEMPTS {
+                invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
+                record_audit_event(
+                    &db,
+                    &request,
+                    "magic_link.code.locked",
+                    row.user_id.as_deref(),
+                    Some(&row.client_id),
+                    Some(LOCAL_AUTH_PROVIDER_ID),
+                    serde_json::json!({ "attempts": attempts_used, "headless": true }),
+                    now,
+                )
+                .await?;
+                return json_status(
+                    &serde_json::json!({
+                        "error": "invalid_grant",
+                        "error_description": "Too many invalid verification codes. Request a new sign-in link.",
+                        "status": "locked",
+                    }),
+                    403,
+                );
+            }
+            let remaining = MAGIC_LINK_CODE_MAX_ATTEMPTS.saturating_sub(attempts_used);
+            return json_status(
+                &serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Invalid verification code. Check your email and try again.",
+                    "status": "invalid_code",
+                    "remainingAttempts": remaining,
+                }),
+                400,
+            );
+        }
+
+        let (issue, user) = if row.consumed_at.is_none() {
+            let client = match global_local_auth_client(&db, &row.client_id).await? {
+                Ok(client) => client,
+                Err(error) => return oauth_error_json("invalid_request", error, 403),
+            };
+            if let Err(error) = validate_local_auth_client_email_policy(&client, &row.email, true) {
+                return oauth_error_json(&error.code, &error.description, 403);
+            }
+            let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
+                .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let (user_id, user_created) =
+                match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
+                    Ok(user) => user,
+                    Err(error) => return oauth_error_json("invalid_grant", error, 400),
+                };
+            let Some(user) = get_user(&db, &user_id).await? else {
+                return json_status(&serde_json::json!({"status": "not_found"}), 404);
+            };
+            if user.disabled_at.is_some() {
+                return oauth_error_json("invalid_request", "user is disabled", 403);
+            }
+            let session_id = format!("sess_{}", random_token()?);
+            if !consume_magic_link_with_code(
+                &db,
+                &row.token_hash,
+                &poll_token_hash,
+                &user_id,
+                &session_id,
+                now,
+            )
+            .await?
+            {
+                return json_status(&serde_json::json!({"status": "consumed"}), 409);
+            }
+            if user_created {
+                record_audit_event(
+                    &db,
+                    &request,
+                    "magic_link.signup",
+                    Some(&user_id),
+                    Some(&row.client_id),
+                    Some(LOCAL_AUTH_PROVIDER_ID),
+                    serde_json::json!({ "headless": true }),
+                    now,
+                )
+                .await?;
+            }
+            upsert_local_auth_identity(&db, &user_id, &row.email, None, "magic_link", now).await?;
+            let issue = issue_local_auth_session_with_id(
+                &request,
+                &db,
+                &row.client_id,
+                &user_id,
+                session_id,
+                &row.return_to,
+                "session.login",
+                "magic_link_code",
+                now,
+            )
+            .await?;
+            (issue, user)
+        } else {
+            let Some(user_id) = row.user_id else {
+                return json_status(&serde_json::json!({"status": "pending"}), 200);
+            };
+            let Some(user) = get_user(&db, &user_id).await? else {
+                return json_status(&serde_json::json!({"status": "not_found"}), 404);
+            };
+            if user.disabled_at.is_some() {
+                return oauth_error_json("invalid_request", "user is disabled", 403);
+            }
+            if let Err(error) = local_auth_session_user(&db, &row.client_id, &user_id).await? {
+                return oauth_error_json("access_denied", error, 403);
+            }
+            if !consume_magic_link_poll_token(&db, &poll_token_hash, now).await? {
+                return json_status(&serde_json::json!({"status": "consumed"}), 409);
+            }
+            let issue = issue_local_auth_session(
+                &request,
+                &db,
+                &row.client_id,
+                &user_id,
+                &row.return_to,
+                "session.login",
+                "magic_link_code",
+                now,
+            )
+            .await?;
+            (issue, user)
+        };
+        return json_status(
+            &serde_json::json!({
+                "status": "complete",
+                "sessionId": issue.session_id,
+                "returnTo": issue.return_to,
+                "user": headless_user_payload(&user, &row.email),
+            }),
+            200,
+        );
+    }
+
+    let Some(_session_id) = row.consumed_session_id.as_deref() else {
+        return json_status(&serde_json::json!({"status": "pending"}), 200);
+    };
+    if !should_allow_magic_link_poll_without_code(&row) {
+        return json_status(&serde_json::json!({"status": "verification_required"}), 200);
+    }
+    let Some(user_id) = row.user_id else {
+        return json_status(&serde_json::json!({"status": "pending"}), 200);
+    };
+    let Some(user) = get_user(&db, &user_id).await? else {
+        return json_status(&serde_json::json!({"status": "not_found"}), 404);
+    };
+    if user.disabled_at.is_some() {
+        return oauth_error_json("invalid_request", "user is disabled", 403);
+    }
+    if let Err(error) = local_auth_session_user(&db, &row.client_id, &user_id).await? {
+        return oauth_error_json("access_denied", error, 403);
+    }
+    if !consume_magic_link_poll_token(&db, &poll_token_hash, now).await? {
+        return json_status(&serde_json::json!({"status": "consumed"}), 409);
+    }
+    let issue = issue_local_auth_session(
+        &request,
+        &db,
+        &row.client_id,
+        &user_id,
+        &row.return_to,
+        "session.login",
+        "magic_link_poll",
+        now,
+    )
+    .await?;
+    json_status(
+        &serde_json::json!({
+            "status": "complete",
+            "sessionId": issue.session_id,
+            "returnTo": issue.return_to,
+            "user": headless_user_payload(&user, &row.email),
+        }),
+        200,
+    )
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn identity_link(request: Request, env: Env) -> worker::Result<Response> {
     let request_url = request.url()?;
@@ -10124,6 +11034,9 @@ fn known_route_path(path: &str) -> bool {
             | "/magic-link/confirm"
             | "/magic-links/consume"
             | "/magic-links/poll"
+            | "/v1/headless/magic-links/request"
+            | "/v1/headless/magic-links/consume"
+            | "/v1/headless/magic-links/poll"
             | "/validate"
             | "/logout"
     ) || path.starts_with("/scim/v2/")
@@ -10510,8 +11423,19 @@ async fn hosted_account(request: Request, env: Env) -> worker::Result<Response> 
 async fn hosted_clients_admin(request: Request, env: Env) -> worker::Result<Response> {
     let url = request.url()?;
     let config = server_config(&env, &url);
+    let theme_catalog = login_theme_catalog_from_env(&env);
     let mut state = ClientsAdminUiState::new(config.issuer().issuer)
-        .with_product_name(product_name_from_env(&env));
+        .with_product_name(product_name_from_env(&env))
+        .with_brand_icon(theme_catalog.default.trimmed_icon())
+        .with_subtitle(
+            theme_catalog
+                .default
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+        );
     state.providers = provider_admin_ui_rows(&env, &config, &[]);
     state.local_auth = local_auth_admin_ui_rows(&env, None);
     let db = env.d1(D1_BINDING)?;
@@ -30850,10 +31774,126 @@ mod tests {
         assert!(known_route_path("/oauth2/callback"));
         assert!(known_route_path("/passkeys/authenticate/options"));
         assert!(known_route_path("/magic-links"));
+        assert!(known_route_path("/v1/headless/magic-links/request"));
+        assert!(known_route_path("/v1/headless/magic-links/consume"));
+        assert!(known_route_path("/v1/headless/magic-links/poll"));
         assert!(known_route_path("/.well-known/assetlinks.json"));
         assert!(!known_route_path("/admin/users/export"));
         assert!(!known_route_path("/api/client-branding"));
         assert!(!known_route_path("/magic_link"));
+    }
+
+    #[test]
+    fn headless_signature_verifies_and_rejects_tampering_or_replay() {
+        let secret = [0x42u8; 32];
+        let body = br#"{"email":"alice@wavey.io","clientId":"wavey-io"}"#;
+        let now = 1_760_000_000i64;
+        let sig = compute_headless_signature(
+            &secret,
+            now,
+            "POST",
+            "/v1/headless/magic-links/request",
+            body,
+        );
+        assert_eq!(sig.len(), 64);
+        assert!(verify_headless_signature(
+            &secret,
+            &now.to_string(),
+            &sig,
+            "POST",
+            "/v1/headless/magic-links/request",
+            body,
+            now + 120,
+        )
+        .is_ok());
+
+        // Tampered body must fail.
+        assert!(verify_headless_signature(
+            &secret,
+            &now.to_string(),
+            &sig,
+            "POST",
+            "/v1/headless/magic-links/request",
+            br#"{"email":"bob@wavey.io","clientId":"wavey-io"}"#,
+            now,
+        )
+        .is_err());
+
+        // Tampered path must fail.
+        assert!(verify_headless_signature(
+            &secret,
+            &now.to_string(),
+            &sig,
+            "POST",
+            "/v1/headless/magic-links/consume",
+            body,
+            now,
+        )
+        .is_err());
+
+        // Expired timestamp beyond replay window must fail.
+        assert!(verify_headless_signature(
+            &secret,
+            &now.to_string(),
+            &sig,
+            "POST",
+            "/v1/headless/magic-links/request",
+            body,
+            now + HEADLESS_SIGNATURE_MAX_SKEW_SECONDS + 1,
+        )
+        .is_err());
+
+        // Wrong secret must fail.
+        let wrong_secret = [0x24u8; 32];
+        assert!(verify_headless_signature(
+            &wrong_secret,
+            &now.to_string(),
+            &sig,
+            "POST",
+            "/v1/headless/magic-links/request",
+            body,
+            now,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_headless_confirm_url_enforces_registered_origins() {
+        let allowed = vec!["https://app.wavey.io".to_owned()];
+        let parsed = validate_headless_confirm_url(
+            "https://app.wavey.io/auth/magic",
+            &allowed,
+            "https://id.wavey.io",
+        )
+        .expect("registered origin should be accepted");
+        assert_eq!(
+            headless_magic_link_url(&parsed, "tok_abc123"),
+            "https://app.wavey.io/auth/magic?token=tok_abc123"
+        );
+
+        // Disallowed phishing domain must be rejected.
+        assert!(validate_headless_confirm_url(
+            "https://evil.example.com/auth/magic",
+            &allowed,
+            "https://id.wavey.io",
+        )
+        .is_err());
+
+        // Query string in confirmUrlBase must be rejected.
+        assert!(validate_headless_confirm_url(
+            "https://app.wavey.io/auth/magic?foo=bar",
+            &allowed,
+            "https://id.wavey.io",
+        )
+        .is_err());
+
+        // Non-https remote URL must be rejected.
+        assert!(validate_headless_confirm_url(
+            "http://app.wavey.io/auth/magic",
+            &allowed,
+            "https://id.wavey.io",
+        )
+        .is_err());
     }
 
     #[test]
