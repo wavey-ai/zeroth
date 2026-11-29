@@ -197,6 +197,12 @@ pub mod migrations {
         sql: include_str!("../migrations/0019_password_resets.sql"),
     };
 
+    pub const MAGIC_LINK_VERIFICATION_CODE: Migration = Migration {
+        version: 20,
+        name: "magic_link_verification_code",
+        sql: include_str!("../migrations/0020_magic_link_verification_code.sql"),
+    };
+
     pub const ALL: &[Migration] = &[
         INIT,
         PASSKEYS,
@@ -217,6 +223,7 @@ pub mod migrations {
         SERVICE_CLIENTS,
         SESSION_AND_CLIENT_LIFECYCLE,
         PASSWORD_RESETS,
+        MAGIC_LINK_VERIFICATION_CODE,
     ];
 }
 
@@ -408,6 +415,21 @@ pub mod compatibility {
         name: "consumed_session_id",
         definition: "TEXT",
     };
+    pub const MAGIC_LINK_VERIFICATION_CODE_HASH: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_magic_links",
+        name: "verification_code_hash",
+        definition: "TEXT",
+    };
+    pub const MAGIC_LINK_VERIFICATION_ATTEMPTS: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_magic_links",
+        name: "verification_attempts",
+        definition: "INTEGER NOT NULL DEFAULT 0",
+    };
+    pub const MAGIC_LINK_SAME_BROWSER: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_magic_links",
+        name: "same_browser",
+        definition: "INTEGER NOT NULL DEFAULT 0",
+    };
     pub const USER_PASSKEY_USER_HANDLE: CompatibilityColumn = CompatibilityColumn {
         table: "zeroth_users",
         name: "passkey_user_handle",
@@ -546,6 +568,9 @@ pub mod compatibility {
         LOCAL_CREDENTIAL_PASSWORD_VERSION,
         MAGIC_LINK_POLL_TOKEN_HASH,
         MAGIC_LINK_CONSUMED_SESSION_ID,
+        MAGIC_LINK_VERIFICATION_CODE_HASH,
+        MAGIC_LINK_VERIFICATION_ATTEMPTS,
+        MAGIC_LINK_SAME_BROWSER,
         PASSKEY_CREDENTIAL_USER_HANDLE,
         PASSKEY_CREDENTIAL_PUBLIC_KEY_ALG,
         PASSKEY_CREDENTIAL_TRANSPORTS,
@@ -1074,5 +1099,37 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn magic_link_verification_code_migration_adds_cross_browser_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in migrations::ALL {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO zeroth_clients (
+                 id, name, redirect_uris_json, allowed_origins_json, created_at, updated_at
+             ) VALUES ('wavey-io', 'Wavey', '[]', '[]', 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO zeroth_magic_links (
+                 token_hash, poll_token_hash, verification_code_hash, email, client_id,
+                 return_to, created_at, expires_at
+             ) VALUES ('tok', 'poll', 'code_hash', 'alice@example.com', 'wavey-io', 'https://app.wavey.io', 100, 700)",
+            [],
+        )
+        .unwrap();
+        let row: (Option<String>, i32, i32) = conn
+            .query_row(
+                "SELECT verification_code_hash, verification_attempts, same_browser
+                 FROM zeroth_magic_links WHERE token_hash = 'tok'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (Some("code_hash".to_owned()), 0, 0));
     }
 }

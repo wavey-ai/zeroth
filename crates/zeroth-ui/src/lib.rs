@@ -146,6 +146,52 @@ body {
   line-height: 1.4;
 }
 
+.yl-login-code-form {
+  display: grid;
+  gap: 10px;
+}
+
+.yl-login-code-form label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.yl-login-code-form input {
+  width: 100%;
+  min-height: 48px;
+  border: 1px solid #86868b;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #1d1d1f;
+  padding: 0 15px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.28em;
+  text-align: center;
+}
+
+.yl-login-code-form button {
+  min-height: 46px;
+  border: 1px solid #1d1d1f;
+  border-radius: 8px;
+  background: #1d1d1f;
+  color: #ffffff;
+  cursor: pointer;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.yl-login-code-form button:hover {
+  background: #333336;
+}
+
 .yl-login-reset {
   min-height: 44px;
 }
@@ -183,10 +229,14 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
   const form = document.getElementById("zeroth-magic-link-form");
   const waiting = document.getElementById("zeroth-magic-link-waiting");
   const waitingText = waiting ? waiting.querySelector("p") : null;
+  const codeForm = document.getElementById("zeroth-magic-link-code-form");
+  const codeInput = document.getElementById("zeroth-magic-code");
   const reset = document.getElementById("zeroth-magic-link-reset");
   const alertBox = document.getElementById("zeroth-yl-alert");
   const defaultWaitingText = waitingText ? waitingText.textContent : "Check your email to finish signing in.";
   let pollTimer = null;
+  let activePollToken = null;
+  let activeReturnTo = null;
 
   const showAlert = (message) => {
     if (!alertBox) return;
@@ -199,6 +249,14 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
     alertBox.hidden = false;
   };
 
+  const setCodeFormDisabled = (disabled) => {
+    if (!codeForm) return;
+    const input = codeForm.querySelector("input");
+    const button = codeForm.querySelector("button[type='submit']");
+    if (input) input.disabled = disabled;
+    if (button) button.disabled = disabled;
+  };
+
   const stopPolling = () => {
     if (pollTimer !== null) window.clearTimeout(pollTimer);
     pollTimer = null;
@@ -206,6 +264,10 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
 
   const startPolling = (returnTo, pollToken) => {
     stopPolling();
+    activePollToken = pollToken || null;
+    activeReturnTo = returnTo;
+    setCodeFormDisabled(false);
+    if (codeInput) codeInput.value = "";
     const poll = async () => {
       try {
         const response = await fetch("/magic-links/poll", {
@@ -220,8 +282,17 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
           window.location.assign(body.returnTo || returnTo);
           return;
         }
-        if (response.status === 409 || body.status === "expired" || body.status === "not_found") {
+        if (response.ok && body.status === "verification_required") {
           stopPolling();
+          if (waitingText) {
+            waitingText.textContent = "Sign-in link opened on another device. Enter the 6-digit code from your email to sign in on this browser.";
+          }
+          if (codeInput) codeInput.focus();
+          return;
+        }
+        if (response.status === 403 || response.status === 409 || body.status === "expired" || body.status === "not_found" || body.status === "locked") {
+          stopPolling();
+          setCodeFormDisabled(true);
           if (waitingText) {
             waitingText.textContent = "This sign-in link has expired or was already used. Request a new email link below.";
           }
@@ -232,6 +303,61 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
     };
     pollTimer = window.setTimeout(poll, 3000);
   };
+
+  if (codeForm) {
+    codeForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      showAlert("");
+      const code = codeInput ? String(codeInput.value || "").trim() : "";
+      if (!activePollToken || !code) {
+        showAlert("Enter the 6-digit verification code from your email.");
+        return;
+      }
+      const button = codeForm.querySelector("button[type='submit']");
+      const originalLabel = button ? button.textContent : "";
+      if (button) {
+        button.disabled = true;
+        button.setAttribute("aria-busy", "true");
+        button.textContent = "Verifying…";
+      }
+      try {
+        const response = await fetch("/magic-links/poll", {
+          method: "POST",
+          credentials: "include",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({ pollToken: activePollToken, code })
+        });
+        const body = await response.json().catch(() => ({}));
+        if (response.ok && body.status === "complete") {
+          stopPolling();
+          window.location.assign(body.returnTo || activeReturnTo || window.location.href);
+          return;
+        }
+        if (response.status === 403 || response.status === 409 || body.status === "locked" || body.status === "expired" || body.status === "not_found") {
+          stopPolling();
+          setCodeFormDisabled(true);
+          showAlert(body.error_description || body.errorDescription || "This verification code is no longer valid. Request a new sign-in link.");
+          return;
+        }
+        const remaining = typeof body.remainingAttempts === "number"
+          ? ` (${body.remainingAttempts} ${body.remainingAttempts === 1 ? "attempt" : "attempts"} left)`
+          : "";
+        showAlert((body.error_description || body.errorDescription || "Invalid verification code.") + remaining);
+        if (codeInput) {
+          codeInput.focus();
+          codeInput.select();
+        }
+      } catch (_) {
+        showAlert("Network error while verifying code.");
+      } finally {
+        if (button && !(codeInput && codeInput.disabled)) {
+          button.disabled = false;
+          button.removeAttribute("aria-busy");
+          button.textContent = originalLabel;
+        }
+      }
+    });
+  }
 
   if (form) {
     form.addEventListener("submit", async (event) => {
@@ -282,7 +408,11 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
   if (reset) {
     reset.addEventListener("click", () => {
       stopPolling();
+      activePollToken = null;
+      activeReturnTo = null;
       showAlert("");
+      setCodeFormDisabled(false);
+      if (codeInput) codeInput.value = "";
       if (waitingText) waitingText.textContent = defaultWaitingText;
       if (waiting) waiting.hidden = true;
       if (form) {
@@ -331,6 +461,7 @@ pub const ZEROTH_UI_CSS: &str = r#"
   --z-login-accent: #0969da;
   --z-login-accent-hover: #0550ae;
   --z-login-accent-text: #ffffff;
+  --z-login-wordmark: var(--z-login-header-text);
 }
 
 * {
@@ -537,6 +668,258 @@ textarea:focus-visible {
   border-color: var(--z-login-panel-border);
   background: var(--z-login-panel);
   color: var(--z-login-text);
+}
+
+.zeroth-magic-waiting {
+  display: grid;
+  gap: 14px;
+}
+
+.zeroth-magic-waiting[hidden] {
+  display: none;
+}
+
+.zeroth-magic-code-form {
+  display: grid;
+  gap: 10px;
+}
+
+.zeroth-code-input {
+  width: 100%;
+  min-height: 48px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: 0.3em;
+  text-align: center;
+  padding: 8px 14px;
+}
+
+.zeroth-login-branded {
+  min-height: 100dvh;
+  color: var(--z-login-text);
+  background:
+    radial-gradient(38rem 26rem at 50% -6rem, color-mix(in srgb, var(--z-login-accent) 16%, transparent), transparent 74%),
+    radial-gradient(30rem 22rem at 92% 94%, rgba(34, 211, 238, 0.08), transparent 72%),
+    linear-gradient(180deg, var(--z-login-page-from) 0%, var(--z-login-page-to) 100%);
+}
+
+.zeroth-login-branded .zeroth-sidebar {
+  display: none;
+}
+
+.zeroth-login-mode.zeroth-login-branded .zeroth-main {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  width: min(460px, 100%);
+  min-height: 100dvh;
+  margin: 0 auto;
+  padding: max(28px, env(safe-area-inset-top)) 20px max(36px, env(safe-area-inset-bottom));
+}
+
+.zeroth-login-branded .zeroth-login-intro {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  width: 100%;
+  margin: 0 0 26px;
+  text-align: center;
+}
+
+.zeroth-login-branded .zeroth-branded-lockup {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.zeroth-login-branded .zeroth-branded-icon {
+  display: block;
+  width: 46px;
+  height: 46px;
+  object-fit: contain;
+  image-rendering: pixelated;
+}
+
+.zeroth-login-branded .zeroth-branded-wordmark {
+  color: var(--z-login-wordmark);
+  font-size: 32px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.zeroth-login-branded .zeroth-branded-subtitle {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  background: linear-gradient(180deg, #ffffff 0%, #c8d0e8 55%, #8892b6 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 1px 0 rgba(0, 0, 0, 0.72));
+}
+
+.zeroth-login-branded .zeroth-login-tagline {
+  margin: 0;
+  color: var(--z-login-muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.zeroth-login-branded .zeroth-grid {
+  width: 100%;
+}
+
+.zeroth-login-branded .zeroth-login-card {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--z-login-panel-border);
+  border-radius: 14px;
+  background: var(--z-login-panel);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.03) inset,
+    0 28px 72px rgba(0, 0, 0, 0.55);
+}
+
+.zeroth-login-branded .zeroth-login-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 0%, var(--z-login-accent) 45%, rgba(34, 211, 238, 0.75) 80%, transparent 100%);
+  pointer-events: none;
+}
+
+.zeroth-login-branded .zeroth-login-card .zeroth-panel-header {
+  border-bottom: 1px solid color-mix(in srgb, var(--z-login-panel-border) 72%, transparent);
+  padding: 18px 24px 14px;
+  background: transparent;
+}
+
+.zeroth-login-branded .zeroth-login-card .zeroth-panel-title {
+  color: var(--z-login-text);
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.zeroth-login-branded .zeroth-login-card .zeroth-panel-body {
+  gap: 16px;
+  padding: 22px 24px 24px;
+}
+
+.zeroth-login-branded .zeroth-login-actions {
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+.zeroth-login-branded .zeroth-field label {
+  color: var(--z-login-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.zeroth-login-branded .zeroth-field input,
+.zeroth-login-branded .zeroth-field textarea,
+.zeroth-login-branded .zeroth-field select {
+  min-height: 44px;
+  border-color: var(--z-login-panel-border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--z-login-page-from) 72%, var(--z-login-panel));
+  color: var(--z-login-text);
+  padding: 10px 13px;
+}
+
+.zeroth-login-branded .zeroth-field input::placeholder {
+  color: color-mix(in srgb, var(--z-login-muted) 68%, transparent);
+}
+
+.zeroth-login-branded .zeroth-field input:focus,
+.zeroth-login-branded .zeroth-field input:focus-visible {
+  border-color: var(--z-login-accent);
+  outline: 2px solid color-mix(in srgb, var(--z-login-accent) 36%, transparent);
+  outline-offset: 1px;
+}
+
+.zeroth-login-branded .zeroth-action {
+  min-height: 42px;
+  border-color: var(--z-login-panel-border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--z-login-page-from) 45%, var(--z-login-panel));
+  color: var(--z-login-text);
+  font-weight: 700;
+}
+
+.zeroth-login-branded .zeroth-action:hover {
+  border-color: var(--z-login-accent);
+  color: var(--z-login-accent);
+}
+
+.zeroth-login-branded .zeroth-action.zeroth-primary {
+  width: 100%;
+  min-height: 46px;
+  border-color: var(--z-login-accent);
+  background: var(--z-login-accent);
+  color: var(--z-login-accent-text);
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--z-login-accent) 28%, transparent);
+}
+
+.zeroth-login-branded .zeroth-action.zeroth-primary:hover {
+  border-color: var(--z-login-accent-hover);
+  background: var(--z-login-accent-hover);
+  color: var(--z-login-accent-text);
+}
+
+.zeroth-login-branded .zeroth-divider,
+.zeroth-login-branded .zeroth-row-meta {
+  color: var(--z-login-muted);
+}
+
+.zeroth-login-branded .zeroth-divider::before,
+.zeroth-login-branded .zeroth-divider::after {
+  background: color-mix(in srgb, var(--z-login-panel-border) 72%, transparent);
+}
+
+.zeroth-login-branded .zeroth-account-alert {
+  width: 100%;
+  border-color: color-mix(in srgb, var(--z-login-accent) 45%, var(--z-login-panel-border));
+  border-left: 3px solid var(--z-login-accent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--z-login-accent) 12%, var(--z-login-panel));
+  color: var(--z-login-text);
+}
+
+.zeroth-login-branded .zeroth-more-options {
+  border-top-color: color-mix(in srgb, var(--z-login-panel-border) 72%, transparent);
+}
+
+.zeroth-login-branded .zeroth-more-options > summary {
+  color: var(--z-login-muted);
+}
+
+.zeroth-login-branded .zeroth-more-options[open] > summary {
+  color: var(--z-login-text);
+}
+
+.zeroth-login-branded .zeroth-row-title {
+  color: var(--z-login-text);
+}
+
+.zeroth-login-branded .zeroth-current-session {
+  border-color: var(--z-login-panel-border);
+  background: color-mix(in srgb, var(--z-login-page-from) 45%, var(--z-login-panel));
 }
 
 .zeroth-yl-login {
@@ -1803,6 +2186,10 @@ pub struct ZerothUiTheme {
     pub accent_color: Option<String>,
     pub accent_hover_color: Option<String>,
     pub accent_text_color: Option<String>,
+    pub subtitle: Option<String>,
+    pub tagline: Option<String>,
+    pub wordmark_color: Option<String>,
+    pub hide_more_options: bool,
 }
 
 impl ZerothUiTheme {
@@ -1811,6 +2198,13 @@ impl ZerothUiTheme {
             .as_deref()
             .map(str::trim)
             .is_some_and(|value| value.eq_ignore_ascii_case("minimal"))
+    }
+
+    fn uses_branded_login(&self) -> bool {
+        self.login_style
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| value.eq_ignore_ascii_case("branded"))
     }
 
     fn uses_yl_vin_login(&self) -> bool {
@@ -1835,6 +2229,7 @@ impl ZerothUiTheme {
             ("--z-login-accent", &self.accent_color),
             ("--z-login-accent-hover", &self.accent_hover_color),
             ("--z-login-accent-text", &self.accent_text_color),
+            ("--z-login-wordmark", &self.wordmark_color),
         ] {
             if let Some(value) = configured_value.as_deref().and_then(normalized_hex_color) {
                 rules.push(format!("{property}: {value};"));
@@ -2324,7 +2719,11 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
                     "<input id=\"zeroth-magic-email\" name=\"email\" type=\"email\" autocomplete=\"email\" inputmode=\"email\" placeholder=\"Email\" required>",
                     "<button type=\"submit\">Continue with email</button></form>",
                     "<div id=\"zeroth-magic-link-waiting\" class=\"yl-login-waiting\" hidden>",
-                    "<p role=\"status\" aria-live=\"polite\">Check your email to finish signing in.</p>",
+                    "<p role=\"status\" aria-live=\"polite\">Check your email and click the sign-in link, or enter the 6-digit code below.</p>",
+                    "<form id=\"zeroth-magic-link-code-form\" class=\"yl-login-code-form\">",
+                    "<label for=\"zeroth-magic-code\">Verification code</label>",
+                    "<input id=\"zeroth-magic-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"7\" placeholder=\"000 000\" required>",
+                    "<button type=\"submit\">Verify code</button></form>",
                     "<button id=\"zeroth-magic-link-reset\" class=\"yl-login-reset\" type=\"button\">Use a different email</button></div>"
                 ),
                 escape_text(&action),
@@ -2455,9 +2854,12 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     let signed_in_login_flow = signed_in && !config.link_identities;
     let login_mode = !signed_in;
     let uses_yl_vin_login = login_mode && config.allow_local_login && theme.uses_yl_vin_login();
+    let uses_branded_login = login_mode && theme.uses_branded_login();
     let uses_minimal_login = login_mode && theme.uses_minimal_login();
     let shell_class = if uses_yl_vin_login {
         "zeroth-shell zeroth-login-mode zeroth-yl-login"
+    } else if uses_branded_login {
+        "zeroth-shell zeroth-login-mode zeroth-login-branded"
     } else if uses_minimal_login {
         "zeroth-shell zeroth-login-mode zeroth-login-minimal"
     } else if login_mode {
@@ -2522,6 +2924,22 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
             }
             .into_any(),
         )
+    } else if uses_branded_login {
+        let icon = theme.brand_icon.clone();
+        let wordmark = product_name.clone();
+        let subtitle = theme.subtitle.clone();
+        Some(
+            view! {
+                <div class="zeroth-login-intro">
+                    <div class="zeroth-branded-lockup">
+                        {icon.map(|src| view! { <img class="zeroth-branded-icon" src=src alt="" /> })}
+                        <span class="zeroth-branded-wordmark">{wordmark}</span>
+                    </div>
+                    {subtitle.map(|sub| view! { <span class="zeroth-branded-subtitle">{sub}</span> })}
+                </div>
+            }
+            .into_any(),
+        )
     } else if uses_minimal_login {
         let icon = theme.brand_icon.clone();
         let accessible_name = product_name.clone();
@@ -2536,7 +2954,8 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     } else {
         None
     };
-    let provider_list_class = if signed_in_login_flow {
+    let has_providers = !providers.is_empty();
+    let provider_list_class = if signed_in_login_flow || !has_providers {
         "zeroth-provider-list zeroth-hidden"
     } else {
         "zeroth-provider-list"
@@ -2576,6 +2995,9 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     let password_status_label = if has_password { "Configured" } else { "Not set" };
     let password_submit_label = if has_password { "Update password" } else { "Set password" };
     let show_admin_attr = if show_admin_link { "true" } else { "false" };
+    let hide_more_options = theme.hide_more_options;
+    let login_tagline = (login_mode).then(|| theme.tagline.clone()).flatten();
+    let show_email_divider = has_providers || !hide_more_options;
     let provider_rows = providers
         .into_iter()
         .map(|provider| provider_row(&config, provider, signed_in))
@@ -2593,10 +3015,16 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
         .map(|passkey| passkey_row(&passkeys_action, &csrf_token, passkey))
         .collect_view();
     let application_rows = applications.into_iter().map(application_row).collect_view();
+    let magic_link_submit_label = if uses_branded_login {
+        "Continue with Magic Link"
+    } else {
+        "Continue"
+    };
     let magic_link_section = (!signed_in && config.allow_local_login && config.show_magic_link_login).then(|| {
         view! {
             <div class="zeroth-auth-group">
-                <div class="zeroth-divider">"Continue with email"</div>
+                {show_email_divider.then(|| view! { <div class="zeroth-divider">"Continue with email"</div> })}
+                {login_tagline.clone().map(|copy| view! { <p class="zeroth-login-tagline">{copy}</p> })}
                 <form id="zeroth-magic-link-form" class="zeroth-form zeroth-login-form" method="post" action=magic_link_action.clone() data-zeroth-local-auth="magic-link">
                     <input type="hidden" name="clientId" value=config.client_id.clone() />
                     <input type="hidden" name="returnTo" value=login_return_to.clone() />
@@ -2605,11 +3033,18 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                             <label for="zeroth-magic-email">"Email"</label>
                             <input id="zeroth-magic-email" name="email" type="email" autocomplete="username webauthn" placeholder="you@example.com" required=true />
                         </div>
-                        <button class="zeroth-action zeroth-primary" type="submit">"Continue"</button>
+                        <button class="zeroth-action zeroth-primary" type="submit">{magic_link_submit_label}</button>
                     </div>
                 </form>
-                <div id="zeroth-magic-link-waiting" hidden=true class="zeroth-login-actions">
-                    <p id="zeroth-magic-link-waiting-text" class="zeroth-row-meta" role="status" aria-live="polite">"Check your email — click the link to sign in. This page will update automatically."</p>
+                <div id="zeroth-magic-link-waiting" hidden=true class="zeroth-magic-waiting">
+                    <p id="zeroth-magic-link-waiting-text" class="zeroth-row-meta" role="status" aria-live="polite">"Check your email — click the link to sign in, or enter the 6-digit verification code below."</p>
+                    <form id="zeroth-magic-link-code-form" class="zeroth-form zeroth-magic-code-form" data-zeroth-magic-code="true">
+                        <div class="zeroth-field">
+                            <label for="zeroth-magic-code">"Verification code"</label>
+                            <input id="zeroth-magic-code" class="zeroth-code-input" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000 000" required=true />
+                        </div>
+                        <button id="zeroth-magic-link-code-submit" class="zeroth-action zeroth-primary" type="submit">"Verify code"</button>
+                    </form>
                     <button id="zeroth-magic-link-reset" class="zeroth-action" type="button">"Use a different email"</button>
                 </div>
             </div>
@@ -2637,7 +3072,7 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
             </div>
         }
     });
-    let more_options_section = (!signed_in && config.allow_local_login).then(|| {
+    let more_options_section = (!signed_in && config.allow_local_login && !hide_more_options).then(|| {
         view! {
             <details class="zeroth-more-options">
                 <summary>"More options"</summary>
@@ -4749,16 +5184,31 @@ function zerothSubmitAction(form, submitter) {
 }
 
 let zerothMagicLinkPollTimer = null;
+let zerothMagicLinkPollToken = null;
+let zerothMagicLinkReturnTo = null;
 
-function zerothMagicLinkShowExpired() {
+function zerothMagicLinkSetCodeDisabled(disabled) {
+  const input = document.getElementById("zeroth-magic-code");
+  const button = document.getElementById("zeroth-magic-link-code-submit");
+  if (input instanceof HTMLInputElement) input.disabled = disabled;
+  if (button instanceof HTMLButtonElement) button.disabled = disabled;
+}
+
+function zerothMagicLinkShowExpired(message) {
+  zerothMagicLinkSetCodeDisabled(true);
   const text = document.getElementById("zeroth-magic-link-waiting-text");
   if (text) {
-    text.textContent = "This sign-in link has expired or was already used. Request a new email link below.";
+    text.textContent = message || "This sign-in link has expired or was already used. Request a new email link below.";
   }
 }
 
 function zerothMagicLinkStartPolling(returnTo, pollToken) {
   zerothMagicLinkStopPolling();
+  zerothMagicLinkPollToken = pollToken || null;
+  zerothMagicLinkReturnTo = returnTo;
+  zerothMagicLinkSetCodeDisabled(false);
+  const codeInput = document.getElementById("zeroth-magic-code");
+  if (codeInput instanceof HTMLInputElement) codeInput.value = "";
   const poll = async () => {
     try {
       let url, resp, data;
@@ -4770,7 +5220,7 @@ function zerothMagicLinkStartPolling(returnTo, pollToken) {
           headers: { Accept: "application/json", "Content-Type": "application/json" },
           body: JSON.stringify({ pollToken })
         });
-        if (resp.status === 409) {
+        if (resp.status === 403 || resp.status === 409) {
           zerothMagicLinkStopPolling();
           zerothMagicLinkShowExpired();
           return;
@@ -4782,7 +5232,17 @@ function zerothMagicLinkStartPolling(returnTo, pollToken) {
             window.location.assign(data.returnTo || returnTo);
             return;
           }
-          if (data && (data.status === "expired" || data.status === "not_found")) {
+          if (data && data.status === "verification_required") {
+            zerothMagicLinkStopPolling();
+            const text = document.getElementById("zeroth-magic-link-waiting-text");
+            if (text) {
+              text.textContent = "Sign-in link opened on another device. Enter the 6-digit verification code from your email to sign in on this browser.";
+            }
+            const input = document.getElementById("zeroth-magic-code");
+            if (input instanceof HTMLInputElement) input.focus();
+            return;
+          }
+          if (data && (data.status === "expired" || data.status === "not_found" || data.status === "locked")) {
             zerothMagicLinkStopPolling();
             zerothMagicLinkShowExpired();
             return;
@@ -4866,11 +5326,16 @@ function zerothBindAccountControls() {
   if (magicReset instanceof HTMLButtonElement) {
     magicReset.addEventListener("click", () => {
       zerothMagicLinkStopPolling();
+      zerothMagicLinkPollToken = null;
+      zerothMagicLinkReturnTo = null;
+      zerothMagicLinkSetCodeDisabled(false);
       zerothShowBanner("");
       const formEl = document.getElementById("zeroth-magic-link-form");
       const waitEl = document.getElementById("zeroth-magic-link-waiting");
       const text = document.getElementById("zeroth-magic-link-waiting-text");
-      if (text) text.textContent = "Check your email — click the link to sign in. This page will update automatically.";
+      const codeInput = document.getElementById("zeroth-magic-code");
+      if (codeInput instanceof HTMLInputElement) codeInput.value = "";
+      if (text) text.textContent = "Check your email — click the link to sign in, or enter the 6-digit verification code below.";
       if (waitEl) waitEl.hidden = true;
       if (formEl) {
         formEl.hidden = false;
@@ -4904,6 +5369,58 @@ document.addEventListener("submit", async (event) => {
   const submitButton = event.submitter instanceof HTMLButtonElement
     ? event.submitter
     : form.querySelector("button[type='submit']");
+
+  if (form.dataset.zerothMagicCode) {
+    event.preventDefault();
+    zerothShowBanner("");
+    const codeInput = document.getElementById("zeroth-magic-code");
+    const code = codeInput instanceof HTMLInputElement ? codeInput.value.trim() : "";
+    if (!zerothMagicLinkPollToken || !code) {
+      zerothShowBanner("Enter the 6-digit verification code from your email.", { error: true });
+      return;
+    }
+    zerothSetBusy(submitButton, true, "Verifying…");
+    try {
+      const url = new URL("/magic-links/poll", window.location.href);
+      const response = await fetch(url.toString(), {
+        method: "POST",
+        credentials: "include",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ pollToken: zerothMagicLinkPollToken, code })
+      });
+      let body = {};
+      try {
+        body = await response.json();
+      } catch (_) {}
+      if (response.ok && body && body.status === "complete") {
+        zerothMagicLinkStopPolling();
+        window.location.assign(body.returnTo || zerothMagicLinkReturnTo || window.location.href);
+        return;
+      }
+      if (response.status === 403 || response.status === 409 || (body && (body.status === "locked" || body.status === "expired" || body.status === "not_found"))) {
+        zerothMagicLinkStopPolling();
+        const lockedMessage = zerothErrorMessage(body, "This verification code is no longer valid. Request a new sign-in link.");
+        zerothMagicLinkShowExpired(lockedMessage);
+        zerothShowBanner(lockedMessage, { error: true });
+        return;
+      }
+      const remaining = body && typeof body.remainingAttempts === "number"
+        ? ` (${body.remainingAttempts} ${body.remainingAttempts === 1 ? "attempt" : "attempts"} left)`
+        : "";
+      zerothShowBanner(zerothErrorMessage(body, "Invalid verification code.") + remaining, { error: true });
+      if (codeInput instanceof HTMLInputElement) {
+        codeInput.focus();
+        codeInput.select();
+      }
+    } catch (error) {
+      zerothShowBanner(error instanceof Error ? error.message : "Network error during verification", { error: true });
+    } finally {
+      if (!(codeInput instanceof HTMLInputElement && codeInput.disabled)) {
+        zerothSetBusy(submitButton, false);
+      }
+    }
+    return;
+  }
 
   if (form.dataset.zerothLocalAuth) {
     event.preventDefault();
@@ -5644,6 +6161,7 @@ mod tests {
                 accent_color: Some("#ff2582".to_owned()),
                 accent_hover_color: Some("#e61d72".to_owned()),
                 accent_text_color: Some("#060609".to_owned()),
+                ..ZerothUiTheme::default()
             }),
         );
 
@@ -6022,6 +6540,48 @@ mod tests {
             state.admin_login_url,
             "https://id.example.com/login?return_to=custom"
         );
+    }
+
+    #[test]
+    fn branded_obsidian_login_renders_lockup_verification_code_and_hides_more_options() {
+        let mut config = ZerothUiConfig::new(
+            "https://id.wavey.io",
+            "wavey-io",
+            "https://app.wavey.io/auth/callback",
+        );
+        config.show_magic_link_login = true;
+        let mut state = ZerothUiState::new(config)
+            .with_product_name("WAVEY")
+            .with_theme(ZerothUiTheme {
+                brand_icon: Some("https://wavey.io/assets/brand/needletail-mark-128.png".to_owned()),
+                login_style: Some("branded".to_owned()),
+                page_background_from: Some("#07070b".to_owned()),
+                page_background_to: Some("#0b0c14".to_owned()),
+                panel_background: Some("#11131e".to_owned()),
+                panel_border_color: Some("#262b42".to_owned()),
+                text_color: Some("#f5f6fb".to_owned()),
+                muted_text_color: Some("#8f98b8".to_owned()),
+                accent_color: Some("#ff2582".to_owned()),
+                accent_hover_color: Some("#ff4898".to_owned()),
+                accent_text_color: Some("#ffffff".to_owned()),
+                subtitle: Some("NEEDLETAIL MEDIA MESH".to_owned()),
+                tagline: Some("Enter your email for a one-time sign-in link.".to_owned()),
+                wordmark_color: Some("#ff2582".to_owned()),
+                hide_more_options: true,
+                ..ZerothUiTheme::default()
+            });
+        state.providers.clear();
+
+        let doc = render_account_document(state);
+        assert!(doc.contains("zeroth-login-branded"));
+        assert!(doc.contains("needletail-mark-128.png"));
+        assert!(doc.contains("NEEDLETAIL MEDIA MESH"));
+        assert!(doc.contains("--z-login-wordmark: #ff2582;"));
+        assert!(doc.contains("Continue with Magic Link"));
+        assert!(doc.contains("zeroth-magic-link-code-form"));
+        assert!(doc.contains("zeroth-magic-code"));
+        assert!(!doc.contains("zeroth-more-options"));
+        assert!(!doc.contains("Connect wallet"));
     }
 
     fn query(url: &Url, key: &str) -> Option<String> {

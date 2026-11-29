@@ -241,6 +241,7 @@ const PASSWORD_DUMMY_SALT: &str = "f1a2c3d4e5b60718293a4b5c6d7e8f90";
 const PASSWORD_DUMMY_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 const MAGIC_LINK_TTL_SECONDS: i32 = 10 * 60;
+const MAGIC_LINK_CODE_MAX_ATTEMPTS: i32 = 5;
 const MAGIC_LINK_CLEANUP_LIMIT: i32 = 64;
 const MAGIC_LINK_EMAIL_ERROR_DETAIL_MAX_CHARS: usize = 160;
 const MAGIC_LINK_DELIVERY_CLOUDFLARE_EMAIL: &str = "cloudflare_email";
@@ -286,6 +287,7 @@ const RATE_LIMIT_SCOPE_OAUTH_REVOKE_CLIENT: &str = "oauth_revoke:client";
 const RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_IP: &str = "oauth_introspect:ip";
 const RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_CLIENT: &str = "oauth_introspect:client";
 const RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP: &str = "magic_link_poll:ip";
+const RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP: &str = "magic_link_code:ip";
 const RATE_LIMIT_SCOPE_SCIM_IP: &str = "scim:ip";
 const RATE_LIMIT_SCOPE_SCIM_TENANT: &str = "scim:tenant";
 const RATE_LIMIT_SCOPE_AUDIT_STREAM_IP: &str = "audit_stream:ip";
@@ -1664,6 +1666,14 @@ struct LoginThemeOverride {
     accent_hover_color: Option<String>,
     #[serde(default)]
     accent_text_color: Option<String>,
+    #[serde(default)]
+    subtitle: Option<String>,
+    #[serde(default)]
+    tagline: Option<String>,
+    #[serde(default)]
+    wordmark_color: Option<String>,
+    #[serde(default)]
+    hide_more_options: Option<bool>,
 }
 
 impl LoginThemeOverride {
@@ -1719,6 +1729,18 @@ impl LoginThemeOverride {
         if other.accent_text_color.is_some() {
             self.accent_text_color.clone_from(&other.accent_text_color);
         }
+        if other.subtitle.is_some() {
+            self.subtitle.clone_from(&other.subtitle);
+        }
+        if other.tagline.is_some() {
+            self.tagline.clone_from(&other.tagline);
+        }
+        if other.wordmark_color.is_some() {
+            self.wordmark_color.clone_from(&other.wordmark_color);
+        }
+        if other.hide_more_options.is_some() {
+            self.hide_more_options = other.hide_more_options;
+        }
     }
 
     fn trimmed_name(&self) -> Option<String> {
@@ -1731,6 +1753,22 @@ impl LoginThemeOverride {
 
     fn trimmed_icon(&self) -> Option<String> {
         self.icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn trimmed_subtitle(&self) -> Option<String> {
+        self.subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn trimmed_tagline(&self) -> Option<String> {
+        self.tagline
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -2749,6 +2787,12 @@ struct MagicLinkRow {
     poll_token_hash: Option<String>,
     #[serde(default)]
     consumed_session_id: Option<String>,
+    #[serde(default)]
+    verification_code_hash: Option<String>,
+    #[serde(default)]
+    verification_attempts: i32,
+    #[serde(default)]
+    same_browser: i32,
 }
 
 #[allow(dead_code)]
@@ -2865,6 +2909,8 @@ struct MagicLinkConsumeRequest {
 struct MagicLinkPollRequest {
     #[serde(alias = "token")]
     poll_token: String,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -8827,10 +8873,15 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
         return public_response();
     }
 
+    let verification_code = generate_magic_link_verification_code()?;
+    let verification_code_hash =
+        hash_magic_link_verification_code(&poll_token_hash, &verification_code);
+
     put_magic_link(
         &db,
         &token_hash,
         &poll_token_hash,
+        &verification_code_hash,
         &email,
         user_id.as_deref(),
         &client.id.0,
@@ -8841,7 +8892,7 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
     )
     .await?;
     let link = magic_link_url(&config, &token)?;
-    let sent = match send_magic_link_email(&env, &email, &link).await {
+    let sent = match send_magic_link_email(&env, &email, &link, &verification_code).await {
         Ok(sent) => sent,
         Err(error) => {
             let error_class = classify_magic_link_email_error(&error);
@@ -8890,7 +8941,8 @@ async fn magic_link_confirm(request: Request, env: Env) -> worker::Result<Respon
     let login_href = format!("{}/login", config.public_base_url.trim_end_matches('/'));
     let Some(token) = query_param(&url, "token").filter(|token| !token.trim().is_empty()) else {
         if request_prefers_html(&request) {
-            let doc = render_browser_error_document(
+            let doc = render_themed_browser_error_document(
+                &env,
                 "Invalid magic link",
                 "This sign-in link is incomplete",
                 "Request a fresh sign-in link from the login page.",
@@ -8904,7 +8956,8 @@ async fn magic_link_confirm(request: Request, env: Env) -> worker::Result<Respon
     let token_hash = hash_secret(token.trim());
     let Some(row) = get_magic_link(&db, &token_hash).await? else {
         if request_prefers_html(&request) {
-            let doc = render_browser_error_document(
+            let doc = render_themed_browser_error_document(
+                &env,
                 "Expired magic link",
                 "This sign-in link is invalid or has expired",
                 "Magic links can only be used once and expire shortly after they are sent. Request a new link to sign in.",
@@ -8917,7 +8970,8 @@ async fn magic_link_confirm(request: Request, env: Env) -> worker::Result<Respon
     };
     if let Err(error) = validate_magic_link(&row, now) {
         if request_prefers_html(&request) {
-            let doc = render_browser_error_document(
+            let doc = render_themed_browser_error_document(
+                &env,
                 "Expired magic link",
                 "This sign-in link can no longer be used",
                 &format!("{error}. Request a fresh sign-in link to continue."),
@@ -8940,12 +8994,13 @@ async fn magic_link_confirm(request: Request, env: Env) -> worker::Result<Respon
         config.public_base_url.trim_end_matches('/')
     );
     let cancel_href = format!("{}/login", config.public_base_url.trim_end_matches('/'));
-    let document = render_confirmation_document(
+    let document = render_themed_confirmation_document(
+        &env,
         "Confirm Magic Link",
         "Continue with magic link?",
-        "This will sign you in and create a browser session.",
+        "This will sign you in on this browser. If you requested this link on another device, enter the 6-digit code from the email there.",
         &action,
-        "Continue",
+        "Continue to sign in",
         &cancel_href,
         &[
             ("token", token.trim()),
@@ -9051,11 +9106,30 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
             return oauth_error_json("invalid_request", "user is disabled", 403);
         }
     }
+    let same_browser = match (
+        row.poll_token_hash.as_deref(),
+        cookie_value(
+            request_header(&request, "Cookie")?.as_deref(),
+            MAGIC_LINK_POLL_COOKIE,
+        ),
+    ) {
+        (Some(poll_token_hash), Some(binding)) => validate_csrf_token(
+            &secret,
+            poll_token_hash,
+            CSRF_ROUTE_FAMILY_MAGIC_LINK_POLL,
+            binding.trim(),
+            now,
+        )
+        .is_ok(),
+        _ => false,
+    };
     let session_id = format!("sess_{}", random_token()?);
     // Atomically claim the one-time magic link BEFORE creating a session or
     // writing session.login audit evidence so concurrent submits cannot leave
-    // orphan active sessions.
-    if !consume_magic_link(&db, &token_hash, &user_id, &session_id, now).await? {
+    // orphan active sessions. Only mark same_browser = 1 when this consuming
+    // browser also holds the matching HttpOnly poll binding cookie created when
+    // the magic link was requested.
+    if !consume_magic_link(&db, &token_hash, &user_id, &session_id, same_browser, now).await? {
         return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
     }
     if user_created {
@@ -9167,7 +9241,8 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
     let row = db
         .prepare(
             "SELECT token_hash, poll_token_hash, email, user_id, client_id, return_to,
-                    created_at, expires_at, consumed_at, consumed_session_id, ip_hash, user_agent
+                    created_at, expires_at, consumed_at, consumed_session_id, ip_hash, user_agent,
+                    verification_code_hash, verification_attempts, same_browser
              FROM zeroth_magic_links WHERE poll_token_hash = ? LIMIT 1",
         )
         .bind_refs(&args)?
@@ -9176,13 +9251,223 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
     let Some(row) = row else {
         return json_status(&serde_json::json!({"status": "not_found"}), 404);
     };
-    if row.expires_at < now && row.consumed_at.is_none() {
+    if row.expires_at <= now {
         return json_status(&serde_json::json!({"status": "expired"}), 200);
     }
-    let Some(session_id) = row.consumed_session_id else {
+
+    let submitted_code = body
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if let Some(raw_code) = submitted_code {
+        if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+            let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+            let subjects = [rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP,
+                    window_seconds: 15 * 60,
+                    max_attempts: 20,
+                },
+                ip.as_str(),
+            )];
+            if let Some(blocked) =
+                rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+            {
+                return rate_limit_error_json(blocked.retry_after_seconds);
+            }
+            if let Some(blocked) =
+                rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+            {
+                return rate_limit_error_json(blocked.retry_after_seconds);
+            }
+        }
+        let Some(expected_hash) = row.verification_code_hash.as_deref() else {
+            invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
+            let response = json_status(
+                &serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Verification code is no longer valid. Request a new sign-in link.",
+                    "status": "locked",
+                }),
+                403,
+            )?;
+            return with_set_cookie(response, &clear_magic_link_poll_binding_cookie());
+        };
+        if !increment_magic_link_verification_attempts(
+            &db,
+            &poll_token_hash,
+            MAGIC_LINK_CODE_MAX_ATTEMPTS,
+            now,
+        )
+        .await?
+        {
+            invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
+            let response = json_status(
+                &serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Too many invalid verification codes. Request a new sign-in link.",
+                    "status": "locked",
+                }),
+                403,
+            )?;
+            return with_set_cookie(response, &clear_magic_link_poll_binding_cookie());
+        }
+        if !verify_magic_link_code_hash(&poll_token_hash, raw_code, expected_hash) {
+            let attempts_used = row.verification_attempts.saturating_add(1);
+            if attempts_used >= MAGIC_LINK_CODE_MAX_ATTEMPTS {
+                invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
+                record_audit_event(
+                    &db,
+                    &request,
+                    "magic_link.code.locked",
+                    row.user_id.as_deref(),
+                    Some(&row.client_id),
+                    Some(LOCAL_AUTH_PROVIDER_ID),
+                    serde_json::json!({ "attempts": attempts_used }),
+                    now,
+                )
+                .await?;
+                let response = json_status(
+                    &serde_json::json!({
+                        "error": "invalid_grant",
+                        "error_description": "Too many invalid verification codes. Request a new sign-in link.",
+                        "status": "locked",
+                    }),
+                    403,
+                )?;
+                return with_set_cookie(response, &clear_magic_link_poll_binding_cookie());
+            }
+            let remaining = MAGIC_LINK_CODE_MAX_ATTEMPTS.saturating_sub(attempts_used);
+            return json_status(
+                &serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Invalid verification code. Check your email and try again.",
+                    "status": "invalid_code",
+                    "remainingAttempts": remaining,
+                }),
+                400,
+            );
+        }
+
+        // Valid 6-digit verification code from the email.
+        // Support both flows:
+        // 1. User typed the code directly before clicking the email link (consumes the magic link atomically).
+        // 2. User clicked the email link on another device (e.g. phone) and then typed the code here.
+        let issue = if row.consumed_at.is_none() {
+            let client = match global_local_auth_client(&db, &row.client_id).await? {
+                Ok(client) => client,
+                Err(error) => return oauth_error_json("invalid_request", error, 403),
+            };
+            if let Err(error) = validate_local_auth_client_email_policy(&client, &row.email, true) {
+                return oauth_error_json(&error.code, &error.description, 403);
+            }
+            let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
+                .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let (user_id, user_created) =
+                match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
+                    Ok(user) => user,
+                    Err(error) => return oauth_error_json("invalid_grant", error, 400),
+                };
+            if let Some(user) = get_user(&db, &user_id).await? {
+                if user.disabled_at.is_some() {
+                    return oauth_error_json("invalid_request", "user is disabled", 403);
+                }
+            }
+            let session_id = format!("sess_{}", random_token()?);
+            if !consume_magic_link_with_code(
+                &db,
+                &row.token_hash,
+                &poll_token_hash,
+                &user_id,
+                &session_id,
+                now,
+            )
+            .await?
+            {
+                return json_status(&serde_json::json!({"status": "consumed"}), 409);
+            }
+            if user_created {
+                record_audit_event(
+                    &db,
+                    &request,
+                    "magic_link.signup",
+                    Some(&user_id),
+                    Some(&row.client_id),
+                    Some(LOCAL_AUTH_PROVIDER_ID),
+                    serde_json::json!({}),
+                    now,
+                )
+                .await?;
+            }
+            upsert_local_auth_identity(&db, &user_id, &row.email, None, "magic_link", now).await?;
+            issue_local_auth_session_with_id(
+                &request,
+                &db,
+                &row.client_id,
+                &user_id,
+                session_id,
+                &row.return_to,
+                "session.login",
+                "magic_link_code",
+                now,
+            )
+            .await?
+        } else {
+            let Some(user_id) = row.user_id else {
+                return json_status(&serde_json::json!({"status": "pending"}), 200);
+            };
+            let Some(user) = get_user(&db, &user_id).await? else {
+                return json_status(&serde_json::json!({"status": "not_found"}), 404);
+            };
+            if user.disabled_at.is_some() {
+                return oauth_error_json("invalid_request", "user is disabled", 403);
+            }
+            if let Err(error) = local_auth_session_user(&db, &row.client_id, &user_id).await? {
+                return oauth_error_json("access_denied", error, 403);
+            }
+            if !consume_magic_link_poll_token(&db, &poll_token_hash, now).await? {
+                return json_status(&serde_json::json!({"status": "consumed"}), 409);
+            }
+            issue_local_auth_session(
+                &request,
+                &db,
+                &row.client_id,
+                &user_id,
+                &row.return_to,
+                "session.login",
+                "magic_link_code",
+                now,
+            )
+            .await?
+        };
+        let response = json_status(
+            &serde_json::json!({"status": "complete", "returnTo": issue.return_to}),
+            200,
+        )?;
+        let response = with_set_cookie(
+            response,
+            &session_cookie(
+                &config.cookie_name,
+                &issue.session_id,
+                SESSION_TTL_SECONDS,
+                config.cookie_domain.as_deref(),
+            ),
+        )?;
+        return with_set_cookie(response, &clear_magic_link_poll_binding_cookie());
+    }
+
+    let Some(_session_id) = row.consumed_session_id.as_deref() else {
         return json_status(&serde_json::json!({"status": "pending"}), 200);
     };
-    // Magic link was consumed on another device — issue a fresh session for this device
+    // Prevent cross-browser session hijacking: if the magic link was opened in
+    // a different browser/device (e.g. phone), require the 6-digit code from
+    // the email before issuing a session to this polling browser.
+    if !should_allow_magic_link_poll_without_code(&row) {
+        return json_status(&serde_json::json!({"status": "verification_required"}), 200);
+    }
     let Some(user_id) = row.user_id else {
         return json_status(&serde_json::json!({"status": "pending"}), 200);
     };
@@ -9209,7 +9494,6 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
         now,
     )
     .await?;
-    let _ = session_id; // original session was on the other device; issue a new one here
     let response = json_status(
         &serde_json::json!({"status": "complete", "returnTo": issue.return_to}),
         200,
@@ -12044,19 +12328,23 @@ fn login_theme_for_client(
         display_name,
         ZerothUiTheme {
             brand_icon: merged.trimmed_icon(),
-            login_style: merged.style,
-            header_background_from: merged.header_background_from,
-            header_background_to: merged.header_background_to,
-            header_text_color: merged.header_text_color,
-            page_background_from: merged.page_background_from,
-            page_background_to: merged.page_background_to,
-            panel_background: merged.panel_background,
-            panel_border_color: merged.panel_border_color,
-            text_color: merged.text_color,
-            muted_text_color: merged.muted_text_color,
-            accent_color: merged.accent_color,
-            accent_hover_color: merged.accent_hover_color,
-            accent_text_color: merged.accent_text_color,
+            login_style: merged.style.clone(),
+            header_background_from: merged.header_background_from.clone(),
+            header_background_to: merged.header_background_to.clone(),
+            header_text_color: merged.header_text_color.clone(),
+            page_background_from: merged.page_background_from.clone(),
+            page_background_to: merged.page_background_to.clone(),
+            panel_background: merged.panel_background.clone(),
+            panel_border_color: merged.panel_border_color.clone(),
+            text_color: merged.text_color.clone(),
+            muted_text_color: merged.muted_text_color.clone(),
+            accent_color: merged.accent_color.clone(),
+            accent_hover_color: merged.accent_hover_color.clone(),
+            accent_text_color: merged.accent_text_color.clone(),
+            subtitle: merged.trimmed_subtitle(),
+            tagline: merged.trimmed_tagline(),
+            wordmark_color: merged.wordmark_color,
+            hide_more_options: merged.hide_more_options.unwrap_or(false),
         },
     )
 }
@@ -12163,6 +12451,11 @@ fn login_theme_catalog_from_env(env: &Env) -> LoginThemeCatalog {
         accent_color: env_string(env, "LOGIN_ACCENT_COLOR"),
         accent_hover_color: env_string(env, "LOGIN_ACCENT_HOVER_COLOR"),
         accent_text_color: env_string(env, "LOGIN_ACCENT_TEXT_COLOR"),
+        subtitle: env_string(env, "LOGIN_SUBTITLE"),
+        tagline: env_string(env, "LOGIN_TAGLINE"),
+        wordmark_color: env_string(env, "LOGIN_WORDMARK_COLOR"),
+        hide_more_options: env_string(env, "LOGIN_HIDE_MORE_OPTIONS")
+            .map(|v| v.trim().eq_ignore_ascii_case("true")),
     });
 
     if let Some(raw) =
@@ -12221,6 +12514,157 @@ fn request_prefers_html(request: &Request) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn standalone_document_theme_parts(
+    env: &Env,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+) {
+    let catalog = login_theme_catalog_from_env(env);
+    let theme = &catalog.default;
+    let brand_name = theme
+        .trimmed_name()
+        .or_else(|| env_string(env, "PRODUCT_NAME"))
+        .unwrap_or_else(|| "Zeroth".to_owned());
+    let favicon = theme
+        .trimmed_icon()
+        .unwrap_or_else(|| "/favicon.svg".to_owned());
+    let bg_from = theme
+        .page_background_from
+        .as_deref()
+        .unwrap_or("#f8fafc")
+        .to_owned();
+    let bg_to = theme
+        .page_background_to
+        .as_deref()
+        .unwrap_or(&bg_from)
+        .to_owned();
+    let panel = theme
+        .panel_background
+        .as_deref()
+        .unwrap_or("#ffffff")
+        .to_owned();
+    let border = theme
+        .panel_border_color
+        .as_deref()
+        .unwrap_or("#cbd5e1")
+        .to_owned();
+    let text = theme
+        .text_color
+        .as_deref()
+        .unwrap_or("#0f172a")
+        .to_owned();
+    let muted = theme
+        .muted_text_color
+        .as_deref()
+        .unwrap_or("#334155")
+        .to_owned();
+    let accent = theme
+        .accent_color
+        .as_deref()
+        .unwrap_or("#0f172a")
+        .to_owned();
+    let accent_hover = theme
+        .accent_hover_color
+        .as_deref()
+        .unwrap_or(&accent)
+        .to_owned();
+    let accent_text = theme
+        .accent_text_color
+        .as_deref()
+        .unwrap_or("#ffffff")
+        .to_owned();
+    let wordmark_color = theme
+        .wordmark_color
+        .as_deref()
+        .or(theme.header_text_color.as_deref())
+        .unwrap_or(&text)
+        .to_owned();
+    let icon_html = theme
+        .trimmed_icon()
+        .map(|src| {
+            format!(
+                "<img class=\"brand-icon\" src=\"{}\" alt=\"\">",
+                html_escape(&src)
+            )
+        })
+        .unwrap_or_default();
+    let subtitle_html = theme
+        .trimmed_subtitle()
+        .map(|sub| format!("<div class=\"brand-sub\">{}</div>", html_escape(&sub)))
+        .unwrap_or_default();
+    let brand_header = format!(
+        "<div class=\"brand\">{icon_html}<div><div class=\"brand-name\" style=\"color:{}\">{}</div>{subtitle_html}</div></div>",
+        html_escape(&wordmark_color),
+        html_escape(&brand_name),
+    );
+    (
+        favicon,
+        brand_header,
+        bg_from,
+        bg_to,
+        panel,
+        border,
+        text,
+        muted,
+        accent,
+        accent_hover,
+        accent_text,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn render_themed_browser_error_document(
+    env: &Env,
+    title: &str,
+    heading: &str,
+    message: &str,
+    cta_href: &str,
+    cta_label: &str,
+) -> String {
+    let (
+        favicon,
+        brand_header,
+        bg_from,
+        bg_to,
+        panel,
+        border,
+        text,
+        muted,
+        accent,
+        accent_hover,
+        accent_text,
+    ) = standalone_document_theme_parts(env);
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"{favicon}\"><title>{title}</title><style>*{{box-sizing:border-box}}body{{font:15px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100svh;display:grid;place-items:center;background:radial-gradient(36rem 24rem at 50% -6rem,color-mix(in srgb,{accent} 16%,transparent),transparent 75%),linear-gradient(180deg,{bg_from} 0%,{bg_to} 100%);color:{text};margin:0;padding:1.5rem}}main{{width:min(28rem,100%);background:{panel};border:1px solid {border};border-radius:14px;padding:1.75rem;box-shadow:0 24px 60px rgba(0,0,0,.35)}}.brand{{display:flex;align-items:center;gap:.75rem;margin-bottom:1.25rem;padding-bottom:1rem;border-bottom:1px solid {border}}}.brand-icon{{width:36px;height:36px;display:block;object-fit:contain;image-rendering:pixelated}}.brand-name{{font-size:1.1rem;font-weight:900;letter-spacing:.06em;text-transform:uppercase;line-height:1.1}}.brand-sub{{font:700 10px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:{muted};margin-top:3px}}h1{{margin:0 0 .6rem;font-size:1.25rem;line-height:1.25}}p{{margin:0 0 1.4rem;color:{muted}}}a{{display:inline-block;border-radius:8px;padding:.7rem 1.15rem;text-decoration:none;font:inherit;font-weight:700;background:{accent};color:{accent_text}}}a:hover{{background:{accent_hover}}}a:focus-visible{{outline:2px solid {accent};outline-offset:2px}}</style></head><body><main role=\"alert\">{brand_header}<h1>{heading}</h1><p>{message}</p><a href=\"{cta_href}\">{cta_label}</a></main></body></html>",
+        favicon = html_escape(&favicon),
+        title = html_escape(title),
+        heading = html_escape(heading),
+        message = html_escape(message),
+        cta_href = html_escape(cta_href),
+        cta_label = html_escape(cta_label),
+        bg_from = html_escape(&bg_from),
+        bg_to = html_escape(&bg_to),
+        panel = html_escape(&panel),
+        border = html_escape(&border),
+        text = html_escape(&text),
+        muted = html_escape(&muted),
+        accent = html_escape(&accent),
+        accent_hover = html_escape(&accent_hover),
+        accent_text = html_escape(&accent_text),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
 fn render_browser_error_document(
     title: &str,
     heading: &str,
@@ -12245,9 +12689,65 @@ fn with_confirmation_document_headers(response: Response) -> worker::Result<Resp
     response.headers().set("X-Frame-Options", "DENY")?;
     response.headers().set(
         "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     )?;
     Ok(response)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn render_themed_confirmation_document(
+    env: &Env,
+    title: &str,
+    heading: &str,
+    message: &str,
+    form_action: &str,
+    submit_label: &str,
+    cancel_href: &str,
+    hidden_inputs: &[(&str, &str)],
+) -> String {
+    let (
+        favicon,
+        brand_header,
+        bg_from,
+        bg_to,
+        panel,
+        border,
+        text,
+        muted,
+        accent,
+        accent_hover,
+        accent_text,
+    ) = standalone_document_theme_parts(env);
+    let hidden_inputs = hidden_inputs
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                html_escape(name),
+                html_escape(value)
+            )
+        })
+        .collect::<String>();
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"{favicon}\"><title>{title}</title><style>*{{box-sizing:border-box}}body{{font:15px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100svh;display:grid;place-items:center;background:radial-gradient(36rem 24rem at 50% -6rem,color-mix(in srgb,{accent} 16%,transparent),transparent 75%),linear-gradient(180deg,{bg_from} 0%,{bg_to} 100%);color:{text};margin:0;padding:1.5rem}}main{{width:min(28rem,100%);background:{panel};border:1px solid {border};border-radius:14px;padding:1.75rem;box-shadow:0 24px 60px rgba(0,0,0,.35)}}.brand{{display:flex;align-items:center;gap:.75rem;margin-bottom:1.25rem;padding-bottom:1rem;border-bottom:1px solid {border}}}.brand-icon{{width:36px;height:36px;display:block;object-fit:contain;image-rendering:pixelated}}.brand-name{{font-size:1.1rem;font-weight:900;letter-spacing:.06em;text-transform:uppercase;line-height:1.1}}.brand-sub{{font:700 10px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:{muted};margin-top:3px}}h1{{margin:0 0 .6rem;font-size:1.25rem;line-height:1.25}}p{{margin:0 0 1.4rem;color:{muted}}}form{{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}}button,a{{border-radius:8px;padding:.72rem 1.15rem;text-decoration:none;font:inherit;font-weight:700}}button{{border:0;background:{accent};color:{accent_text};cursor:pointer}}button:hover{{background:{accent_hover}}}button:focus-visible,a:focus-visible{{outline:2px solid {accent};outline-offset:2px}}a{{border:1px solid {border};color:{text};background:transparent}}a:hover{{border-color:{accent};color:{accent}}}</style></head><body><main>{brand_header}<h1>{heading}</h1><p>{message}</p><form id=\"cf\" method=\"post\" action=\"{form_action}\">{hidden_inputs}<button type=\"submit\">{submit_label}</button><a href=\"{cancel_href}\">Cancel</a></form></main></body></html>",
+        favicon = html_escape(&favicon),
+        title = html_escape(title),
+        heading = html_escape(heading),
+        message = html_escape(message),
+        form_action = html_escape(form_action),
+        hidden_inputs = hidden_inputs,
+        submit_label = html_escape(submit_label),
+        cancel_href = html_escape(cancel_href),
+        bg_from = html_escape(&bg_from),
+        bg_to = html_escape(&bg_to),
+        panel = html_escape(&panel),
+        border = html_escape(&border),
+        text = html_escape(&text),
+        muted = html_escape(&muted),
+        accent = html_escape(&accent),
+        accent_hover = html_escape(&accent_hover),
+        accent_text = html_escape(&accent_text),
+    )
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -13446,11 +13946,66 @@ async fn cleanup_expired_wallet_challenges(
     Ok(())
 }
 
+fn normalize_magic_link_code(raw: &str) -> Option<String> {
+    let digits: String = raw
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-')
+        .collect();
+    if digits.len() == 6 && digits.chars().all(|ch| ch.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+fn format_magic_link_code_for_email(code: &str) -> String {
+    if code.len() == 6 && code.is_ascii() {
+        format!("{} {}", &code[..3], &code[3..])
+    } else {
+        code.to_owned()
+    }
+}
+
+fn hash_magic_link_verification_code(poll_token_hash: &str, code: &str) -> String {
+    hash_secret(&format!("magic_link_code:{poll_token_hash}:{code}"))
+}
+
+fn verify_magic_link_code_hash(
+    poll_token_hash: &str,
+    submitted_code: &str,
+    expected_hash: &str,
+) -> bool {
+    let Some(normalized) = normalize_magic_link_code(submitted_code) else {
+        return false;
+    };
+    let candidate = hash_magic_link_verification_code(poll_token_hash, &normalized);
+    constant_time_eq(&candidate, expected_hash)
+}
+
+fn should_allow_magic_link_poll_without_code(row: &MagicLinkRow) -> bool {
+    row.consumed_session_id.is_some() && row.same_browser != 0
+}
+
+#[cfg(target_arch = "wasm32")]
+fn generate_magic_link_verification_code() -> worker::Result<String> {
+    const BOUND: u32 = 1_000_000;
+    const LIMIT: u32 = (u32::MAX / BOUND) * BOUND;
+    loop {
+        let mut bytes = [0u8; 4];
+        fill_random(&mut bytes)?;
+        let value = u32::from_be_bytes(bytes);
+        if value < LIMIT {
+            return Ok(format!("{:06}", value % BOUND));
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn put_magic_link(
     db: &worker::d1::D1Database,
     token_hash: &str,
     poll_token_hash: &str,
+    verification_code_hash: &str,
     email: &str,
     user_id: Option<&str>,
     client_id: &str,
@@ -13465,6 +14020,7 @@ async fn put_magic_link(
     let args = [
         worker::d1::D1Type::Text(token_hash),
         worker::d1::D1Type::Text(poll_token_hash),
+        worker::d1::D1Type::Text(verification_code_hash),
         worker::d1::D1Type::Text(email),
         user_id,
         worker::d1::D1Type::Text(client_id),
@@ -13476,9 +14032,9 @@ async fn put_magic_link(
     ];
     db.prepare(
         "INSERT INTO zeroth_magic_links (
-             token_hash, poll_token_hash, email, user_id, client_id, return_to, created_at,
-             expires_at, ip_hash, user_agent
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             token_hash, poll_token_hash, verification_code_hash, email, user_id, client_id,
+             return_to, created_at, expires_at, ip_hash, user_agent
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind_refs(&args)?
     .run()
@@ -13494,7 +14050,8 @@ async fn get_magic_link(
     let args = [worker::d1::D1Type::Text(token_hash)];
     db.prepare(
         "SELECT token_hash, poll_token_hash, email, user_id, client_id, return_to, created_at,
-                expires_at, consumed_at, consumed_session_id, ip_hash, user_agent
+                expires_at, consumed_at, consumed_session_id, ip_hash, user_agent,
+                verification_code_hash, verification_attempts, same_browser
          FROM zeroth_magic_links
          WHERE token_hash = ?
          LIMIT 1",
@@ -13510,6 +14067,37 @@ async fn consume_magic_link(
     token_hash: &str,
     user_id: &str,
     session_id: &str,
+    same_browser: bool,
+    now: i32,
+) -> worker::Result<bool> {
+    let same_browser_flag = if same_browser { 1 } else { 0 };
+    let args = [
+        worker::d1::D1Type::Integer(now),
+        worker::d1::D1Type::Text(user_id),
+        worker::d1::D1Type::Text(session_id),
+        worker::d1::D1Type::Integer(same_browser_flag),
+        worker::d1::D1Type::Text(token_hash),
+        worker::d1::D1Type::Integer(now),
+    ];
+    let result = db
+        .prepare(
+            "UPDATE zeroth_magic_links
+             SET consumed_at = ?, user_id = ?, consumed_session_id = ?, same_browser = ?
+             WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?",
+        )
+        .bind_refs(&args)?
+        .run()
+        .await?;
+    d1_result_changed_one(result)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn consume_magic_link_with_code(
+    db: &worker::d1::D1Database,
+    token_hash: &str,
+    poll_token_hash: &str,
+    user_id: &str,
+    session_id: &str,
     now: i32,
 ) -> worker::Result<bool> {
     let args = [
@@ -13517,18 +14105,66 @@ async fn consume_magic_link(
         worker::d1::D1Type::Text(user_id),
         worker::d1::D1Type::Text(session_id),
         worker::d1::D1Type::Text(token_hash),
+        worker::d1::D1Type::Text(poll_token_hash),
         worker::d1::D1Type::Integer(now),
     ];
     let result = db
         .prepare(
             "UPDATE zeroth_magic_links
-             SET consumed_at = ?, user_id = ?, consumed_session_id = ?
-             WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?",
+             SET consumed_at = ?, user_id = ?, consumed_session_id = ?, same_browser = 1,
+                 poll_token_hash = NULL, verification_code_hash = NULL
+             WHERE token_hash = ?
+               AND poll_token_hash = ?
+               AND consumed_at IS NULL
+               AND expires_at > ?",
         )
         .bind_refs(&args)?
         .run()
         .await?;
     d1_result_changed_one(result)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn increment_magic_link_verification_attempts(
+    db: &worker::d1::D1Database,
+    poll_token_hash: &str,
+    max_attempts: i32,
+    now: i32,
+) -> worker::Result<bool> {
+    let args = [
+        worker::d1::D1Type::Text(poll_token_hash),
+        worker::d1::D1Type::Integer(max_attempts),
+        worker::d1::D1Type::Integer(now),
+    ];
+    let result = db
+        .prepare(
+            "UPDATE zeroth_magic_links
+             SET verification_attempts = verification_attempts + 1
+             WHERE poll_token_hash = ?
+               AND verification_attempts < ?
+               AND expires_at > ?",
+        )
+        .bind_refs(&args)?
+        .run()
+        .await?;
+    d1_result_changed_one(result)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn invalidate_magic_link_poll_token(
+    db: &worker::d1::D1Database,
+    poll_token_hash: &str,
+) -> worker::Result<()> {
+    let args = [worker::d1::D1Type::Text(poll_token_hash)];
+    db.prepare(
+        "UPDATE zeroth_magic_links
+         SET poll_token_hash = NULL, verification_code_hash = NULL
+         WHERE poll_token_hash = ?",
+    )
+    .bind_refs(&args)?
+    .run()
+    .await?;
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -13544,7 +14180,7 @@ async fn consume_magic_link_poll_token(
     let result = db
         .prepare(
             "UPDATE zeroth_magic_links
-             SET poll_token_hash = NULL
+             SET poll_token_hash = NULL, verification_code_hash = NULL
              WHERE poll_token_hash = ?
                AND consumed_at IS NOT NULL
                AND consumed_session_id IS NOT NULL
@@ -21333,11 +21969,16 @@ async fn send_transactional_email(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn send_magic_link_email(env: &Env, email: &str, link: &str) -> Result<bool, String> {
+async fn send_magic_link_email(
+    env: &Env,
+    email: &str,
+    link: &str,
+    verification_code: &str,
+) -> Result<bool, String> {
     let Some(from) = magic_link_from_env(env) else {
         return Ok(false);
     };
-    let content = magic_link_email_content(env, &from, link);
+    let content = magic_link_email_content(env, &from, link, verification_code);
     send_transactional_email(env, email, link, &content).await
 }
 
@@ -21384,15 +22025,70 @@ fn magic_link_from_env(env: &Env) -> Option<String> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn magic_link_email_content(env: &Env, from: &str, link: &str) -> MagicLinkEmailContent {
-    let product_name = env_string(env, "PRODUCT_NAME").unwrap_or_else(|| "Zeroth".to_owned());
+fn magic_link_email_content(
+    env: &Env,
+    from: &str,
+    link: &str,
+    verification_code: &str,
+) -> MagicLinkEmailContent {
+    let catalog = login_theme_catalog_from_env(env);
+    let default_theme = &catalog.default;
+    let product_name = default_theme
+        .trimmed_name()
+        .or_else(|| env_string(env, "PRODUCT_NAME"))
+        .unwrap_or_else(|| "Zeroth".to_owned());
+    let formatted_code = format_magic_link_code_for_email(verification_code);
+    let bg = default_theme
+        .page_background_from
+        .as_deref()
+        .unwrap_or("#f8fafc");
+    let panel_bg = default_theme
+        .panel_background
+        .as_deref()
+        .unwrap_or("#ffffff");
+    let border = default_theme
+        .panel_border_color
+        .as_deref()
+        .unwrap_or("#cbd5e1");
+    let text_color = default_theme.text_color.as_deref().unwrap_or("#0f172a");
+    let muted = default_theme
+        .muted_text_color
+        .as_deref()
+        .unwrap_or("#475569");
+    let accent = default_theme.accent_color.as_deref().unwrap_or("#0f172a");
+    let accent_text = default_theme
+        .accent_text_color
+        .as_deref()
+        .unwrap_or("#ffffff");
     let subject = format!("Sign in to {product_name}");
-    let text = format!("Sign in to {product_name}:\n\n{link}\n\nThis link expires in 10 minutes.");
+    let text = format!(
+        "Sign in to {product_name}:\n\n\
+         {link}\n\n\
+         Signing in on another browser or device? Enter this 6-digit verification code where you requested the link:\n\n\
+         {formatted_code}\n\n\
+         This link and code expire in 10 minutes. If you did not request this email, you can safely ignore it."
+    );
+    let escaped_name = html_escape_text(&product_name);
+    let escaped_link = html_escape_text(link);
+    let escaped_code = html_escape_text(&formatted_code);
+    let icon_markup = default_theme
+        .trimmed_icon()
+        .map(|src| {
+            format!(
+                r#"<img src="{}" alt="" width="36" height="36" style="display:inline-block;vertical-align:middle;margin-right:10px;border-radius:6px;">"#,
+                html_escape_text(&src)
+            )
+        })
+        .unwrap_or_default();
     let html = format!(
-        r#"<p>Sign in to {}:</p><p><a href="{}">{}</a></p><p>This link expires in 10 minutes.</p>"#,
-        html_escape_text(&product_name),
-        html_escape_text(link),
-        html_escape_text(link)
+        r#"<div style="margin:0;padding:32px 16px;background:{bg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:{text_color};"><div style="max-width:480px;margin:0 auto;background:{panel_bg};border:1px solid {border};border-radius:12px;padding:28px 24px;"><div style="margin-bottom:20px;">{icon_markup}<span style="font-size:20px;font-weight:800;letter-spacing:0.04em;vertical-align:middle;color:{accent};">{escaped_name}</span></div><p style="margin:0 0 18px;font-size:15px;line-height:1.5;color:{text_color};">Click below to sign in to <strong>{escaped_name}</strong>:</p><p style="margin:0 0 22px;"><a href="{escaped_link}" style="display:inline-block;background:{accent};color:{accent_text};text-decoration:none;font-weight:700;font-size:15px;padding:12px 20px;border-radius:8px;">Sign in to {escaped_name}</a></p><div style="border:1px solid {border};border-radius:10px;padding:16px;margin:0 0 20px;background:{bg};"><div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:{muted};margin-bottom:8px;">Verification code (for another device or browser)</div><div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:28px;font-weight:800;letter-spacing:0.22em;color:{text_color};">{escaped_code}</div></div><p style="margin:0 0 10px;font-size:12px;line-height:1.5;color:{muted};word-break:break-all;">Or copy this link: <a href="{escaped_link}" style="color:{accent};">{escaped_link}</a></p><p style="margin:0;font-size:12px;line-height:1.5;color:{muted};">This link and code expire in 10 minutes. Never share this code with anyone. If you didn't request this sign-in, you can safely ignore this email.</p></div></div>"#,
+        bg = html_escape_text(bg),
+        panel_bg = html_escape_text(panel_bg),
+        border = html_escape_text(border),
+        text_color = html_escape_text(text_color),
+        muted = html_escape_text(muted),
+        accent = html_escape_text(accent),
+        accent_text = html_escape_text(accent_text),
     );
     MagicLinkEmailContent {
         from: from.to_owned(),
@@ -26311,6 +27007,86 @@ mod tests {
             MAGIC_LINK_EMAIL_ERROR_DETAIL_MAX_CHARS
         );
         assert!(sanitized.ends_with("..."));
+    }
+
+    #[test]
+    fn magic_link_verification_code_normalizes_formats_and_verifies_per_poll_token() {
+        assert_eq!(normalize_magic_link_code("482 913"), Some("482913".to_owned()));
+        assert_eq!(normalize_magic_link_code("482-913"), Some("482913".to_owned()));
+        assert_eq!(normalize_magic_link_code(" 000042 \n"), Some("000042".to_owned()));
+        assert_eq!(normalize_magic_link_code("12345"), None);
+        assert_eq!(normalize_magic_link_code("1234567"), None);
+        assert_eq!(normalize_magic_link_code("12a456"), None);
+        assert_eq!(format_magic_link_code_for_email("482913"), "482 913");
+
+        let poll_hash = hash_secret("poll-token-a");
+        let other_poll_hash = hash_secret("poll-token-b");
+        let code_hash = hash_magic_link_verification_code(&poll_hash, "482913");
+        assert!(verify_magic_link_code_hash(&poll_hash, "482 913", &code_hash));
+        assert!(verify_magic_link_code_hash(&poll_hash, "482-913", &code_hash));
+        assert!(!verify_magic_link_code_hash(&poll_hash, "482914", &code_hash));
+        assert!(!verify_magic_link_code_hash(&other_poll_hash, "482913", &code_hash));
+    }
+
+    #[test]
+    fn magic_link_poll_without_code_requires_same_browser_consumption() {
+        let base = MagicLinkRow {
+            token_hash: "tok".to_owned(),
+            email: "alice@example.com".to_owned(),
+            user_id: Some("usr_1".to_owned()),
+            client_id: "wavey-io".to_owned(),
+            return_to: "https://app.wavey.io/auth/callback".to_owned(),
+            created_at: 100,
+            expires_at: 700,
+            consumed_at: Some(120),
+            ip_hash: None,
+            user_agent: None,
+            poll_token_hash: Some("poll".to_owned()),
+            consumed_session_id: Some("sess_1".to_owned()),
+            verification_code_hash: Some("hash".to_owned()),
+            verification_attempts: 0,
+            same_browser: 0,
+        };
+        // Cross-browser (e.g. Alice opened Bob's requested link on her phone): MUST NOT auto-login Bob!
+        assert!(!should_allow_magic_link_poll_without_code(&base));
+        // Same-browser (consuming browser carried the matching HttpOnly poll binding cookie): allowed.
+        let same_browser_row = MagicLinkRow {
+            same_browser: 1,
+            ..base.clone()
+        };
+        assert!(should_allow_magic_link_poll_without_code(&same_browser_row));
+        // Unconsumed: not allowed.
+        let pending_row = MagicLinkRow {
+            consumed_session_id: None,
+            same_browser: 1,
+            ..base
+        };
+        assert!(!should_allow_magic_link_poll_without_code(&pending_row));
+    }
+
+    #[test]
+    fn login_theme_override_deserializes_branded_wavey_fields() {
+        let parsed: LoginThemeCatalog = serde_json::from_str(
+            r##"{
+                "default": {
+                    "name": "WAVEY",
+                    "icon": "https://wavey.io/assets/brand/needletail-mark-128.png",
+                    "style": "branded",
+                    "subtitle": "NEEDLETAIL MEDIA MESH",
+                    "tagline": "Sign in with a one-time magic link.",
+                    "wordmarkColor": "#ff2582",
+                    "hideMoreOptions": true,
+                    "pageBackgroundFrom": "#07070b",
+                    "panelBackground": "#11131e",
+                    "accentColor": "#ff2582"
+                }
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(parsed.default.style.as_deref(), Some("branded"));
+        assert_eq!(parsed.default.trimmed_subtitle().as_deref(), Some("NEEDLETAIL MEDIA MESH"));
+        assert_eq!(parsed.default.wordmark_color.as_deref(), Some("#ff2582"));
+        assert_eq!(parsed.default.hide_more_options, Some(true));
     }
 
     #[test]
