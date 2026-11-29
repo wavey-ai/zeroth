@@ -90,7 +90,7 @@ use zeroth_ui::{
 };
 #[cfg(target_arch = "wasm32")]
 use zeroth_ui::{
-    LocalAuthAdminUi, LocalAuthDeliveryAdminUi, ProviderAdminUi, ProviderFailureAdminUi,
+    LocalAuthAdminUi, LocalAuthDeliveryAdminUi, PasskeyUi, ProviderAdminUi, ProviderFailureAdminUi,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -281,6 +281,21 @@ const RATE_LIMIT_SCOPE_WALLET_VERIFY_CHALLENGE: &str = "wallet_verify:challenge"
 const RATE_LIMIT_SCOPE_OAUTH_TOKEN_IP: &str = "oauth_token:ip";
 const RATE_LIMIT_SCOPE_OAUTH_TOKEN_CLIENT: &str = "oauth_token:client";
 const RATE_LIMIT_SCOPE_OAUTH_TOKEN_GRANT: &str = "oauth_token:grant";
+const RATE_LIMIT_SCOPE_OAUTH_REVOKE_IP: &str = "oauth_revoke:ip";
+const RATE_LIMIT_SCOPE_OAUTH_REVOKE_CLIENT: &str = "oauth_revoke:client";
+const RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_IP: &str = "oauth_introspect:ip";
+const RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_CLIENT: &str = "oauth_introspect:client";
+const RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP: &str = "magic_link_poll:ip";
+const RATE_LIMIT_SCOPE_SCIM_IP: &str = "scim:ip";
+const RATE_LIMIT_SCOPE_SCIM_TENANT: &str = "scim:tenant";
+const RATE_LIMIT_SCOPE_AUDIT_STREAM_IP: &str = "audit_stream:ip";
+const STEP_UP_MAX_AGE_SECONDS_DEFAULT: i32 = 10 * 60;
+const STEP_UP_MAX_AGE_SECONDS_MIN: i32 = 60;
+const STEP_UP_MAX_AGE_SECONDS_MAX: i32 = 60 * 60;
+const OAUTH_FORM_BODY_LIMIT: usize = 32 * 1024;
+const CSRF_FORM_BODY_LIMIT: usize = 16 * 1024;
+const PROVIDER_CLOCK_SKEW_SECONDS: i64 = 60;
+const API_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; frame-ancestors 'none'";
 const CSRF_ROUTE_FAMILY_ACCOUNT: &str = "account";
 const CSRF_ROUTE_FAMILY_ADMIN: &str = "admin";
 const CSRF_ROUTE_FAMILY_LOGOUT: &str = "logout";
@@ -304,7 +319,7 @@ const DEFAULT_NATIVE_TOKEN_SCOPE: &str = "openid profile email";
 const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Zeroth-Token-Purpose";
 const CORS_MAX_AGE_SECONDS: &str = "600";
-const HTML_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'";
+const HTML_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'";
 const PERMISSIONS_POLICY: &str = "camera=(), geolocation=(), microphone=(), payment=(), publickey-credentials-create=(self), publickey-credentials-get=(self), usb=()";
 const ZEROTH_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#2d333b"/><stop offset="0.58" stop-color="#1f2328"/><stop offset="1" stop-color="#0b0f19"/></linearGradient></defs><rect width="64" height="64" rx="12" fill="url(#g)"/><path d="M17 16h30L25 48h25" fill="none" stroke="#f9fafb" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const ZEROTH_PROFILE_MENU_JS: &str = r###"
@@ -535,7 +550,8 @@ const ZEROTH_PROFILE_MENU_JS: &str = r###"
     .zeroth-menu-action-primary:hover { background: #020617; color: #fff; }
     .zeroth-menu-action-secondary { background: rgba(17,24,39,0.06); color: #111827; }
     .zeroth-menu-action-secondary:hover { background: rgba(17,24,39,0.1); border-color: rgba(17,24,39,0.16); color: #111827; }
-    .zeroth-status { color: rgba(255,255,255,0.68); font-size: 12px; padding: 8px 10px; }
+    .zeroth-menu-button:focus-visible, .zeroth-menu-link:focus-visible, .zeroth-menu-item:focus-visible, .zeroth-menu-action:focus-visible { outline: 2px solid #0969da; outline-offset: 2px; }
+    .zeroth-status { color: #57606a; font-size: 12px; padding: 8px 10px; }
   `;
 
   async function tokenFor(options, host) {
@@ -659,14 +675,14 @@ const ZEROTH_PROFILE_MENU_JS: &str = r###"
     const user = state.user;
     const name = first(user, ["name", "displayName", "email", "sub"]) || "Account";
     const email = first(user, ["email", "sub"]);
-    const adminItem = state.showAdmin ? `<a class="zeroth-menu-item" href="${esc(adminUrl)}"><span>Admin</span><span>Open</span></a>` : "";
+    const adminItem = state.showAdmin ? `<a class="zeroth-menu-item" role="menuitem" href="${esc(adminUrl)}"><span>Admin</span><span>Open</span></a>` : "";
     if (state.open) {
       state.portalHtml = `<div class="zeroth-popover" role="menu" data-zeroth-portal-popover>
         <div class="zeroth-menu-head"><span class="zeroth-avatar">${avatar(user, identityUserIcon(state.cookieIdentity))}</span><div><div class="zeroth-menu-name">${esc(name)}</div><div class="zeroth-menu-email">${esc(email)}</div></div></div>
         <div class="zeroth-menu-list">
-          <a class="zeroth-menu-item" href="${esc(accountUrl)}"><span>Account</span><span>Manage</span></a>
+          <a class="zeroth-menu-item" role="menuitem" href="${esc(accountUrl)}"><span>Account</span><span>Manage</span></a>
           ${adminItem}
-          <button class="zeroth-menu-item zeroth-menu-item-danger" type="button" data-zeroth-menu-logout><span>Sign out</span><span>End session</span></button>
+          <button class="zeroth-menu-item zeroth-menu-item-danger" role="menuitem" type="button" data-zeroth-menu-logout><span>Sign out</span><span>End session</span></button>
         </div>
       </div>`;
     }
@@ -861,12 +877,19 @@ const ZEROTH_PROFILE_MENU_JS: &str = r###"
         headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
         body.set("_csrf", state.csrfToken);
       }
-      await fetch(logoutUrl, {
-        method: "POST",
-        credentials: "include",
-        headers,
-        body: body.toString(),
-      }).catch(() => null);
+      try {
+        const res = await fetch(logoutUrl, {
+          method: "POST",
+          credentials: "include",
+          headers,
+          body: body.toString(),
+        });
+        if (!res.ok && res.type !== "opaqueredirect") {
+          return;
+        }
+      } catch (_) {
+        return;
+      }
       state.authenticated = false;
       state.user = null;
       state.open = false;
@@ -921,6 +944,14 @@ const ZEROTH_PROFILE_MENU_JS: &str = r###"
       if (path.includes(host) || path.includes(root) || (portal && path.includes(portal))) return;
       state.open = false;
       renderState();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.open) {
+        state.open = false;
+        renderState();
+        const btn = triggerButton();
+        if (btn) btn.focus();
+      }
     });
     window.addEventListener("resize", schedulePopoverPosition, { passive: true });
     window.addEventListener("scroll", schedulePopoverPosition, { passive: true, capture: true });
@@ -1036,7 +1067,8 @@ const ZEROTH_PROFILE_PANEL_JS: &str = r###"
     .zeroth-actions { display: flex; flex-wrap: wrap; gap: 8px; }
     .zeroth-action { appearance: none; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; color: #111827; padding: 8px 10px; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
     .zeroth-primary { border-color: #111827; background: #111827; color: #fff; }
-    .zeroth-status { color: #6b7280; font-size: 12px; min-height: 18px; }
+    .zeroth-action:focus-visible, .zeroth-field input:focus-visible { outline: 2px solid #0969da; outline-offset: 2px; }
+    .zeroth-status { color: #57606a; font-size: 12px; min-height: 18px; }
     .zeroth-error { color: #991b1b; }
   `;
 
@@ -1094,10 +1126,10 @@ const ZEROTH_PROFILE_PANEL_JS: &str = r###"
         <div class="zeroth-body">
           <div class="zeroth-profile"><div class="zeroth-avatar">${avatar(user)}</div><div><div class="zeroth-name">${esc(user.name || user.email || "Signed in")}</div><div class="zeroth-meta">${esc(user.email || user.sub)}</div></div></div>
           <form class="zeroth-form" data-zeroth-profile-form>
-            <div class="zeroth-field"><label>Display name</label><input name="displayName" autocomplete="name" value="${esc(user.name || "")}"></div>
-            <div class="zeroth-field"><label>Picture URL</label><input name="pictureUrl" autocomplete="url" value="${esc(user.picture || "")}"></div>
+            <div class="zeroth-field"><label for="zeroth-panel-display-name">Display name</label><input id="zeroth-panel-display-name" name="displayName" autocomplete="name" value="${esc(user.name || "")}"></div>
+            <div class="zeroth-field"><label for="zeroth-panel-picture-url">Picture URL</label><input id="zeroth-panel-picture-url" name="pictureUrl" autocomplete="url" value="${esc(user.picture || "")}"></div>
             <div class="zeroth-actions"><button class="zeroth-action zeroth-primary" type="submit">Save profile</button><button class="zeroth-action" data-zeroth-refresh type="button">Refresh</button></div>
-            <div class="zeroth-status" data-zeroth-status>${esc(state.status || "")}</div>
+            <div class="zeroth-status" role="status" aria-live="polite" data-zeroth-status>${esc(state.status || "")}</div>
           </form>
           <div class="zeroth-grid"><div class="zeroth-section-title">Sign-in methods</div>${identities.map((identity) => `<div class="zeroth-row"><div class="zeroth-row-main"><div class="zeroth-row-name">${esc(providerLabel(identity.providerId || identity.provider_id))}</div><div class="zeroth-row-meta">${esc(identity.email || identity.displayName || identity.display_name || shortId(identity.providerSubject || identity.provider_subject))}</div></div><div class="zeroth-row-meta">${identity.emailVerified || identity.email_verified ? "Verified" : ""}</div></div>`).join("") || `<div class="zeroth-meta">No linked sign-in methods returned.</div>`}</div>
           <div class="zeroth-grid"><div class="zeroth-section-title">Sessions</div>${sessions.slice(0, 4).map((session) => `<div class="zeroth-row"><div class="zeroth-row-main"><div class="zeroth-row-name">${esc(session.current ? "Current session" : "Session")}</div><div class="zeroth-row-meta">${esc(session.clientId || session.client_id || "Browser")} - expires ${esc(fmtTime(session.expiresAt || session.expires_at))}</div></div></div>`).join("") || `<div class="zeroth-meta">No active sessions returned.</div>`}</div>
@@ -1446,6 +1478,10 @@ struct ClientRow {
     #[serde(default)]
     secret_hash: Option<String>,
     #[serde(default)]
+    previous_secret_hash: Option<String>,
+    #[serde(default)]
+    previous_secret_expires_at: Option<i32>,
+    #[serde(default)]
     redirect_uris_json: String,
     #[serde(default)]
     allowed_origins_json: String,
@@ -1495,6 +1531,9 @@ struct ClientResponse {
     confidential: bool,
     disabled: bool,
     has_secret: bool,
+    has_previous_secret: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_secret_expires_at: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1789,6 +1828,10 @@ struct ClientUpsertRequest {
     client_secret: Option<String>,
     #[serde(default, alias = "secret_hash")]
     secret_hash: Option<String>,
+    #[serde(default, alias = "rotate_secret_grace_seconds")]
+    rotate_secret_grace_seconds: Option<i32>,
+    #[serde(default, alias = "clear_previous_secret")]
+    clear_previous_secret: bool,
     #[serde(default)]
     disabled: bool,
 }
@@ -1808,6 +1851,8 @@ struct ValidatedClientUpsert {
     visible_login_methods: Vec<String>,
     confidential: bool,
     secret_hash: Option<String>,
+    rotate_secret_grace_seconds: Option<i32>,
+    clear_previous_secret: bool,
     disabled: bool,
 }
 
@@ -2611,6 +2656,7 @@ struct PasswordRegisterRequest {
 struct PasswordLoginRequest {
     email: String,
     password: String,
+    #[allow(dead_code)]
     #[serde(default, alias = "confirm_password")]
     confirm_password: Option<String>,
     #[serde(default, alias = "return_to")]
@@ -2972,6 +3018,8 @@ struct ClientBasicAuth {
 struct RegisteredClient {
     client: Client,
     secret_hash: Option<String>,
+    previous_secret_hash: Option<String>,
+    previous_secret_expires_at: Option<i32>,
     account_scope: ClientAccountScope,
     visible_login_methods: Vec<String>,
 }
@@ -3038,6 +3086,8 @@ struct SessionRow {
     created_at: i32,
     expires_at: i32,
     #[serde(default)]
+    last_used_at: Option<i32>,
+    #[serde(default)]
     revoked_at: Option<i32>,
     #[serde(default)]
     user_agent: Option<String>,
@@ -3100,9 +3150,13 @@ struct UserInfoResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    email_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3133,7 +3187,48 @@ struct SessionListItemResponse {
     client_id: Option<String>,
     created_at: i32,
     expires_at: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_agent: Option<String>,
     current: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeyListItemResponse {
+    credential_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    transports: Vec<String>,
+    backup_eligible: bool,
+    backup_state: bool,
+    sign_count: i64,
+    public_key_alg: i32,
+    created_at: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeysListResponse {
+    passkeys: Vec<PasskeyListItemResponse>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeyRenameRequest {
+    credential_id: String,
+    label: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordChangeRequest {
+    #[serde(default)]
+    current_password: Option<String>,
+    new_password: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3482,6 +3577,7 @@ struct CurrentAccount {
     user: UserRow,
     client_id: Option<String>,
     session_id: Option<String>,
+    session_created_at: Option<i32>,
     scope: Option<String>,
     access_token: bool,
 }
@@ -3639,6 +3735,12 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         (Method::Delete, "/account") => delete_account(request, env).await,
         (Method::Get, "/profile-menu.js") => profile_menu_script(),
         (Method::Get, "/profile-panel.js") => profile_panel_script(),
+        (Method::Get, "/ui.css") => static_text_asset(zeroth_ui::ZEROTH_UI_CSS, "text/css; charset=utf-8"),
+        (Method::Get, "/admin.css") => static_text_asset(zeroth_ui::ZEROTH_CLIENTS_ADMIN_CSS, "text/css; charset=utf-8"),
+        (Method::Get, "/yl-login.css") => static_text_asset(zeroth_ui::YL_VIN_LOGIN_CSS, "text/css; charset=utf-8"),
+        (Method::Get, "/ui.js") => static_text_asset(zeroth_ui::ZEROTH_UI_SCRIPT, "application/javascript; charset=utf-8"),
+        (Method::Get, "/admin.js") => static_text_asset(zeroth_ui::ZEROTH_CLIENTS_ADMIN_SCRIPT, "application/javascript; charset=utf-8"),
+        (Method::Get, "/yl-login.js") => static_text_asset(zeroth_ui::YL_VIN_LOGIN_SCRIPT, "application/javascript; charset=utf-8"),
         (Method::Get, "/admin") => hosted_clients_admin(request, env).await,
         (Method::Get, "/admin/clients" | "/admin/tenants" | "/admin/service-clients") => {
             hosted_clients_admin(request, env).await
@@ -3653,13 +3755,14 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         (Method::Post, "/oauth/token") => oauth_token(request, env).await,
         (Method::Post, "/oauth/revoke") => oauth_revoke(request, env).await,
         (Method::Post, "/oauth/introspect") => oauth_introspect(request, env).await,
-        (Method::Get, "/userinfo") => userinfo(request, env).await,
+        (Method::Get | Method::Post, "/userinfo") => userinfo(request, env).await,
         (Method::Post, "/tokens") => client_issuer_access_token(request, env).await,
         (Method::Get, "/session") => session(request, env).await,
         (Method::Get | Method::Delete, "/sessions") => sessions(request, env).await,
         (Method::Get | Method::Patch, "/profile") => profile(request, env).await,
         (Method::Post, "/identities/link") => identity_link(request, env).await,
         (Method::Get | Method::Delete, "/identities") => identities(request, env).await,
+        (Method::Get | Method::Patch | Method::Delete, "/passkeys") => passkeys(request, env).await,
         (Method::Post, "/passkeys/register/options") => {
             passkey_register_options(request, env).await
         }
@@ -3679,6 +3782,7 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         ) => redirect_local_auth_get_to_login(request, env),
         (Method::Post, "/password/register") => password_register(request, env).await,
         (Method::Post, "/password/login") => password_login(request, env).await,
+        (Method::Post, "/password/change") => password_change(request, env).await,
         (Method::Post, "/wallet/challenge") => evm_wallet_challenge(request, env).await,
         (Method::Post, "/wallet/verify") => evm_wallet_verify(request, env).await,
         (Method::Post, "/magic-links") => magic_link_request(request, env).await,
@@ -3711,10 +3815,12 @@ fn with_response_security_headers(response: Response) -> worker::Result<Response
     headers.set("Strict-Transport-Security", "max-age=31536000")?;
 
     let content_type = headers.get("Content-Type")?.unwrap_or_default();
-    if content_type.to_ascii_lowercase().starts_with("text/html")
-        && headers.get("Content-Security-Policy")?.is_none()
-    {
-        headers.set("Content-Security-Policy", HTML_CONTENT_SECURITY_POLICY)?;
+    if headers.get("Content-Security-Policy")?.is_none() {
+        if content_type.to_ascii_lowercase().starts_with("text/html") {
+            headers.set("Content-Security-Policy", HTML_CONTENT_SECURITY_POLICY)?;
+        } else {
+            headers.set("Content-Security-Policy", API_CONTENT_SECURITY_POLICY)?;
+        }
     }
     if headers.get("Cache-Control")?.is_none() {
         headers.set("Cache-Control", "no-store")?;
@@ -4271,12 +4377,37 @@ async fn clients(mut request: Request, env: Env) -> worker::Result<Response> {
             let cleanup = db
                 .prepare("DELETE FROM zeroth_audit_write_guards WHERE id=?")
                 .bind_refs(&[worker::d1::D1Type::Text(guard_id)])?;
-            audit_capture::commit(
-                &db,
-                vec![guard, upsert_client_statement(&db, &upsert, now)?, cleanup],
-                &[event],
-            )
-            .await?;
+            let mut changes = vec![guard, upsert_client_statement(&db, &upsert, now)?];
+            if !upsert.confidential || upsert.clear_previous_secret {
+                changes.push(
+                    db.prepare("UPDATE zeroth_clients SET previous_secret_hash = NULL, previous_secret_expires_at = NULL WHERE id = ?")
+                        .bind_refs(&[worker::d1::D1Type::Text(&upsert.id)])?,
+                );
+            } else if let Some(new_hash) = upsert.secret_hash.as_deref() {
+                let prev_hash = previous
+                    .as_ref()
+                    .and_then(|row| row.secret_hash.as_deref())
+                    .filter(|old| *old != new_hash);
+                let grace = upsert.rotate_secret_grace_seconds.unwrap_or(0);
+                if let (Some(old_hash), true) = (prev_hash, grace > 0) {
+                    let expires_at = now.saturating_add(grace);
+                    changes.push(
+                        db.prepare("UPDATE zeroth_clients SET previous_secret_hash = ?, previous_secret_expires_at = ? WHERE id = ?")
+                            .bind_refs(&[
+                                worker::d1::D1Type::Text(old_hash),
+                                worker::d1::D1Type::Integer(expires_at),
+                                worker::d1::D1Type::Text(&upsert.id),
+                            ])?,
+                    );
+                } else {
+                    changes.push(
+                        db.prepare("UPDATE zeroth_clients SET previous_secret_hash = NULL, previous_secret_expires_at = NULL WHERE id = ?")
+                            .bind_refs(&[worker::d1::D1Type::Text(&upsert.id)])?,
+                    );
+                }
+            }
+            changes.push(cleanup);
+            audit_capture::commit(&db, changes, &[event]).await?;
             let row = get_client_row_for_admin(&db, &upsert.id)
                 .await?
                 .ok_or_else(|| worker_error("client upsert did not return a row".into()))?;
@@ -4601,6 +4732,28 @@ async fn events(request: Request, env: Env) -> worker::Result<Response> {
             )
             .await
             {
+                if canonical_route_path(url.path()) == "/audit" && request_prefers_html(&request) {
+                    if error.status == 401 && env_string(&env, "DEFAULT_LOGIN_CLIENT_ID").is_some() {
+                        let return_target = format!(
+                            "{}{}",
+                            url.path(),
+                            url.query().map(|q| format!("?{q}")).unwrap_or_default()
+                        );
+                        return redirect_to_hosted_admin_login(&config, &return_target);
+                    }
+                    let account_href =
+                        format!("{}/account", config.public_base_url.trim_end_matches('/'));
+                    let doc = render_browser_error_document(
+                        "Audit access denied",
+                        "Audit history access required",
+                        &error.description,
+                        &account_href,
+                        "Return to account",
+                    );
+                    return with_confirmation_document_headers(
+                        Response::from_html(doc)?.with_status(error.status),
+                    );
+                }
                 return client_management_error_json(&error);
             }
         }
@@ -4746,9 +4899,12 @@ async fn oauth_token(mut request: Request, env: Env) -> worker::Result<Response>
             );
         }
     };
-    if let Err(error) =
-        validate_token_client_auth(&registered_client, &form.client_id, &form.client_auth)
-    {
+    if let Err(error) = validate_token_client_auth_at(
+        &registered_client,
+        &form.client_id,
+        &form.client_auth,
+        unix_timestamp_seconds(),
+    ) {
         if let Some(blocked) = rate_limit_increment_subjects(
             &db,
             &rate_limit_key,
@@ -5021,7 +5177,12 @@ async fn refresh_token_token(
             );
         }
     };
-    let issue = TokenIssue::from_refresh_token(&row).with_user_claims(&user_claims);
+    let narrowed_scope = match narrow_refresh_token_scope(&row.scope, form.scope.as_deref()) {
+        Ok(scope) => scope,
+        Err(error) => return token_exchange_error_json(&error, 400),
+    };
+    let mut issue = TokenIssue::from_refresh_token(&row).with_user_claims(&user_claims);
+    issue.scope = narrowed_scope;
     let replacement = random_token()?;
     let replacement_hash = hash_secret(&replacement);
     let response = token_response(config, signing_key, &issue, Some(replacement), now)
@@ -5247,6 +5408,9 @@ async fn resolve_native_oidc_provider_profile(
 #[cfg(target_arch = "wasm32")]
 async fn oauth_revoke(mut request: Request, env: Env) -> worker::Result<Response> {
     use worker::d1::D1Type as V;
+    if let Some(response) = service_clients::maybe_revoke(&request, &env).await? {
+        return Ok(response);
+    }
     let origin = request_origin(&request)?;
     let form = match token_revocation_form_from_request(&mut request).await {
         Ok(form) => form,
@@ -5256,6 +5420,38 @@ async fn oauth_revoke(mut request: Request, env: Env) -> worker::Result<Response
         return token_exchange_error_json(&error, 400);
     }
     let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+        let subjects = [
+            rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_IP,
+                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+                },
+                ip.as_str(),
+            ),
+            rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_CLIENT,
+                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+                },
+                form.client_id.as_str(),
+            ),
+        ];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+    }
     let registered_client = match get_registered_client(&db, &form.client_id).await? {
         Some(client) => client,
         None => {
@@ -5265,9 +5461,12 @@ async fn oauth_revoke(mut request: Request, env: Env) -> worker::Result<Response
             );
         }
     };
-    if let Err(error) =
-        validate_token_client_auth(&registered_client, &form.client_id, &form.client_auth)
-    {
+    if let Err(error) = validate_token_client_auth_at(
+        &registered_client,
+        &form.client_id,
+        &form.client_auth,
+        unix_timestamp_seconds(),
+    ) {
         return token_exchange_error_json(&error, 401);
     }
     if let Err(error) =
@@ -5334,6 +5533,38 @@ async fn oauth_introspect(mut request: Request, env: Env) -> worker::Result<Resp
     }
 
     let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+        let subjects = [
+            rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_IP,
+                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+                },
+                ip.as_str(),
+            ),
+            rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_CLIENT,
+                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+                },
+                form.client_id.as_str(),
+            ),
+        ];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+    }
     let registered_client = match get_registered_client(&db, &form.client_id).await? {
         Some(client) => client,
         None => {
@@ -5343,9 +5574,12 @@ async fn oauth_introspect(mut request: Request, env: Env) -> worker::Result<Resp
             );
         }
     };
-    if let Err(error) =
-        validate_introspection_client_auth(&registered_client, &form.client_id, &form.client_auth)
-    {
+    if let Err(error) = validate_introspection_client_auth_at(
+        &registered_client,
+        &form.client_id,
+        &form.client_auth,
+        now,
+    ) {
         return token_exchange_error_json(&error, 401);
     }
     if let Err(error) =
@@ -5384,9 +5618,16 @@ async fn userinfo(request: Request, env: Env) -> worker::Result<Response> {
         Ok(claims) => claims,
         Err(error) => return oauth_error_json("invalid_token", error, 401),
     };
+    if !scope_contains(claims.scope.as_deref(), "openid") {
+        return oauth_error_json(
+            "insufficient_scope",
+            "access token requires openid scope for userinfo",
+            403,
+        );
+    }
 
     let db = env.d1(D1_BINDING)?;
-    let user = match get_user(&db, &claims.sub).await? {
+    let user = match get_user_token_claims(&db, &claims.sub).await? {
         Some(user) => user,
         None => return oauth_error_json("invalid_token", "user was not found", 401),
     };
@@ -5404,7 +5645,7 @@ async fn userinfo(request: Request, env: Env) -> worker::Result<Response> {
         return oauth_error_json("invalid_request", error, 403);
     }
 
-    let response = json(&userinfo_response(&user, claims.scope.as_deref()))?;
+    let response = json(&userinfo_response_with_claims(&user, claims.scope.as_deref()))?;
     with_cors_actual_headers(response, origin.as_deref())
 }
 
@@ -5700,6 +5941,23 @@ async fn sessions(request: Request, env: Env) -> worker::Result<Response> {
             {
                 return oauth_error_json("invalid_request", error, 403);
             }
+            let scope = query_param(&request_url, "scope");
+            if scope.as_deref() == Some("others") {
+                let current_session_id = current.session_id.as_deref().unwrap_or_default();
+                let now = unix_timestamp_seconds();
+                revoke_other_sessions_with_audit(
+                    &db,
+                    &request,
+                    &current.user.id,
+                    current_session_id,
+                    current.client_id.as_deref(),
+                    "session.revoke_others",
+                    now,
+                )
+                .await?;
+                let response = json(&serde_json::json!({ "ok": true }))?;
+                return with_cors_actual_headers(response, origin.as_deref());
+            }
             let Some(session_id) =
                 query_param(&request_url, "session_id").filter(|id| !id.is_empty())
             else {
@@ -5851,6 +6109,12 @@ async fn identities(request: Request, env: Env) -> worker::Result<Response> {
                     403,
                 );
             }
+            let step_up_max_age = step_up_max_age_seconds(&env);
+            if !current.session_created_at.is_some_and(|created_at| {
+                session_is_recent_for_step_up(created_at, now, step_up_max_age)
+            }) {
+                return reauth_required_json(step_up_max_age);
+            }
             let csrf_token = csrf_token_from_header(&request)?;
             if let Err(error) = validate_browser_session_mutation(
                 &request,
@@ -5916,6 +6180,12 @@ async fn identities(request: Request, env: Env) -> worker::Result<Response> {
                     &identity.provider_subject,
                     now,
                 )?);
+            } else if identity.provider_id == LOCAL_AUTH_PROVIDER_ID {
+                changes.push(disable_local_credential_statement(
+                    &db,
+                    &current.user.id,
+                    now,
+                )?);
             }
             changes.push(identity_cleanup_guard_statement(&db, &event.0.event_id)?);
             changes.push(identity_cleanup_guard_statement(&db, &account_guard)?);
@@ -5925,6 +6195,341 @@ async fn identities(request: Request, env: Env) -> worker::Result<Response> {
         }
         _ => json_status(&serde_json::json!({ "error": "method_not_allowed" }), 405),
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn passkeys(mut request: Request, env: Env) -> worker::Result<Response> {
+    use worker::d1::D1Type as V;
+    let request_url = request.url()?;
+    let config = server_config(&env, &request_url);
+    let origin = request_origin_for_config(&request, &config)?;
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let current =
+        match current_account_from_request(&request, &env, &db, &config, origin.as_deref(), now)
+            .await?
+        {
+            Ok(current) => current,
+            Err(error) => return oauth_error_json(error.code, error.description, error.status),
+        };
+
+    match request.method() {
+        Method::Get => {
+            if let Err(error) = current.require_profile_scope() {
+                return oauth_error_json(error.code, error.description, error.status);
+            }
+            let rows = list_passkey_credentials_for_user(&db, &current.user.id).await?;
+            let response = json(&passkeys_list_response(&rows))?;
+            with_cors_actual_headers(response, origin.as_deref())
+        }
+        Method::Patch => {
+            if current.access_token {
+                return oauth_error_json(
+                    "invalid_request",
+                    "passkey rename requires hosted account session",
+                    403,
+                );
+            }
+            let csrf_token = csrf_token_from_header(&request)?;
+            if let Err(error) = validate_browser_session_mutation(
+                &request,
+                &env,
+                &db,
+                &config,
+                current.client_id.as_deref(),
+                current.session_id.as_deref().unwrap_or_default(),
+                CSRF_ROUTE_FAMILY_ACCOUNT,
+                csrf_token.as_deref(),
+                now,
+            )
+            .await?
+            {
+                return oauth_error_json("invalid_request", error, 403);
+            }
+            let body = match passkey_json_from_request::<PasskeyRenameRequest>(&mut request).await {
+                Ok(body) => body,
+                Err(error) => return oauth_error_json("invalid_request", error, 400),
+            };
+            let credential_id = body.credential_id.trim();
+            if credential_id.is_empty() || credential_id.len() > 512 {
+                return oauth_error_json("invalid_request", "invalid credentialId", 400);
+            }
+            let label = match validate_passkey_label(body.label.as_deref()) {
+                Ok(label) => label,
+                Err(error) => return oauth_error_json("invalid_request", error, 400),
+            };
+            let rows = list_passkey_credentials_for_user(&db, &current.user.id).await?;
+            if !rows.iter().any(|row| row.credential_id == credential_id) {
+                return oauth_error_json("invalid_request", "passkey was not found", 404);
+            }
+            let event = prepare_audit_event(
+                &db,
+                Some(&request),
+                Some(audit_capture::actor_from_user(Some(&current.user.id)).map_err(worker_error)?),
+                "passkey.rename",
+                Some(&current.user.id),
+                current.client_id.as_deref(),
+                Some("passkey"),
+                serde_json::json!({}),
+                now,
+            )
+            .await?;
+            let account_guard = format!("account_{}", event.0.event_id);
+            let changes = vec![
+                identity_account_auth_guard_statement(&db, &current, &account_guard, now)?,
+                db.prepare(RENAME_OWN_PASSKEY_SQL).bind_refs(&[
+                    d1_optional_text(label.as_deref()),
+                    V::Integer(now),
+                    V::Text(credential_id),
+                    V::Text(&current.user.id),
+                ])?,
+                identity_cleanup_guard_statement(&db, &account_guard)?,
+            ];
+            audit_capture::commit(&db, changes, &[event]).await?;
+            let response = json(&serde_json::json!({ "ok": true, "label": label }))?;
+            with_cors_actual_headers(response, origin.as_deref())
+        }
+        Method::Delete => {
+            if current.access_token {
+                return oauth_error_json(
+                    "invalid_request",
+                    "passkey removal requires hosted account session",
+                    403,
+                );
+            }
+            let step_up_max_age = step_up_max_age_seconds(&env);
+            if !current.session_created_at.is_some_and(|created_at| {
+                session_is_recent_for_step_up(created_at, now, step_up_max_age)
+            }) {
+                return reauth_required_json(step_up_max_age);
+            }
+            let csrf_token = csrf_token_from_header(&request)?;
+            if let Err(error) = validate_browser_session_mutation(
+                &request,
+                &env,
+                &db,
+                &config,
+                current.client_id.as_deref(),
+                current.session_id.as_deref().unwrap_or_default(),
+                CSRF_ROUTE_FAMILY_ACCOUNT,
+                csrf_token.as_deref(),
+                now,
+            )
+            .await?
+            {
+                return oauth_error_json("invalid_request", error, 403);
+            }
+            let Some(credential_id) =
+                query_param(&request_url, "credential_id").filter(|id| !id.trim().is_empty())
+            else {
+                return oauth_error_json("invalid_request", "missing credential_id", 400);
+            };
+            let credential_id = credential_id.trim();
+            if !identity_exists_for_user(&db, &current.user.id, "passkey", credential_id).await? {
+                return oauth_error_json("invalid_request", "passkey was not found", 404);
+            }
+            if count_identities_for_user(&db, &current.user.id).await? <= 1 {
+                return oauth_error_json(
+                    "invalid_request",
+                    "cannot remove the last active sign-in method",
+                    400,
+                );
+            }
+            let event = prepare_audit_event(
+                &db,
+                Some(&request),
+                Some(audit_capture::actor_from_user(Some(&current.user.id)).map_err(worker_error)?),
+                "passkey.delete",
+                Some(&current.user.id),
+                current.client_id.as_deref(),
+                Some("passkey"),
+                serde_json::json!({}),
+                now,
+            )
+            .await?;
+            let mut changes = delete_user_identity_statements(
+                &db,
+                &current.user.id,
+                "passkey",
+                credential_id,
+                &event.0.event_id,
+            )?;
+            let account_guard = format!("account_{}", event.0.event_id);
+            changes.insert(
+                0,
+                identity_account_auth_guard_statement(&db, &current, &account_guard, now)?,
+            );
+            changes.push(disable_passkey_credential_statement(
+                &db,
+                &current.user.id,
+                credential_id,
+                now,
+            )?);
+            changes.push(identity_cleanup_guard_statement(&db, &event.0.event_id)?);
+            changes.push(identity_cleanup_guard_statement(&db, &account_guard)?);
+            audit_capture::commit(&db, changes, &[event]).await?;
+            let response = json(&serde_json::json!({ "ok": true }))?;
+            with_cors_actual_headers(response, origin.as_deref())
+        }
+        _ => json_status(&serde_json::json!({ "error": "method_not_allowed" }), 405),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn password_change(mut request: Request, env: Env) -> worker::Result<Response> {
+    let url = request.url()?;
+    let config = server_config(&env, &url);
+    let origin = request_origin_for_config(&request, &config)?;
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let rate_limit_key = rate_limit_key_from_env(&env).map_err(worker_error)?;
+    let current =
+        match current_account_from_request(&request, &env, &db, &config, origin.as_deref(), now)
+            .await?
+        {
+            Ok(current) => current,
+            Err(error) => return oauth_error_json(error.code, error.description, error.status),
+        };
+    if current.access_token || current.session_id.as_deref().is_none_or(str::is_empty) {
+        return oauth_error_json(
+            "invalid_request",
+            "password change requires hosted account session",
+            403,
+        );
+    }
+    let csrf_token = csrf_token_from_header(&request)?;
+    if let Err(error) = validate_browser_session_mutation(
+        &request,
+        &env,
+        &db,
+        &config,
+        current.client_id.as_deref(),
+        current.session_id.as_deref().unwrap_or_default(),
+        CSRF_ROUTE_FAMILY_ACCOUNT,
+        csrf_token.as_deref(),
+        now,
+    )
+    .await?
+    {
+        return oauth_error_json("invalid_request", error, 403);
+    }
+    let step_up_max_age = step_up_max_age_seconds(&env);
+    if !current
+        .session_created_at
+        .is_some_and(|created_at| session_is_recent_for_step_up(created_at, now, step_up_max_age))
+    {
+        return reauth_required_json(step_up_max_age);
+    }
+    let body = match local_auth_body_from_request::<PasswordChangeRequest>(&mut request).await {
+        Ok(body) => body,
+        Err(error) => return oauth_error_json("invalid_request", error, 400),
+    };
+    let Some(email) = current
+        .user
+        .primary_email
+        .as_deref()
+        .and_then(|value| validate_local_auth_email(value).ok())
+    else {
+        return oauth_error_json(
+            "invalid_request",
+            "account requires a primary email address before setting a password",
+            400,
+        );
+    };
+    if let Err(error) = validate_local_auth_password_for_email(&body.new_password, &email) {
+        return oauth_error_json("invalid_request", error, 400);
+    }
+    let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+    let subjects = [
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_PASSWORD_LOGIN_IP,
+                window_seconds: 15 * 60,
+                max_attempts: 20,
+            },
+            ip.as_str(),
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_PASSWORD_LOGIN_EMAIL,
+                window_seconds: 15 * 60,
+                max_attempts: 5,
+            },
+            email.as_str(),
+        ),
+    ];
+    if let Some(blocked) = rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await? {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(existing) = get_local_credential(&db, &email).await? {
+        if existing.user_id != current.user.id {
+            return oauth_error_json(
+                "invalid_request",
+                "email is already attached to another password credential",
+                409,
+            );
+        }
+        if existing.disabled_at.is_none() {
+            let Some(current_password) = body
+                .current_password
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            else {
+                return oauth_error_json(
+                    "invalid_request",
+                    "currentPassword is required to change an existing password",
+                    400,
+                );
+            };
+            let verification =
+                local_auth_password_matches(&env, &existing, current_password).await?;
+            if !verification.valid {
+                return oauth_error_json("invalid_grant", "current password is incorrect", 401);
+            }
+        }
+    }
+    let peppers = password_pepper_from_env(&env).map_err(worker_error)?;
+    let salt = random_token()?;
+    let password_hash =
+        password_hash_current(&body.new_password, &salt, peppers.current.value.as_slice()).await?;
+    upsert_local_credential(
+        &db,
+        &email,
+        &current.user.id,
+        &password_hash,
+        &salt,
+        &peppers.current.id,
+        PASSWORD_PBKDF2_ITERATIONS,
+        now,
+    )
+    .await?;
+    upsert_local_auth_identity(
+        &db,
+        &current.user.id,
+        &email,
+        current.user.display_name.as_deref(),
+        "password",
+        now,
+    )
+    .await?;
+    let keep_session_id = current.session_id.as_deref().unwrap_or_default();
+    revoke_other_sessions_with_audit(
+        &db,
+        &request,
+        &current.user.id,
+        keep_session_id,
+        current.client_id.as_deref(),
+        "password.change",
+        now,
+    )
+    .await?;
+    let response = json(&serde_json::json!({ "ok": true, "otherSessionsRevoked": true }))?;
+    with_cors_actual_headers(response, origin.as_deref())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5945,20 +6550,15 @@ async fn passkey_register_options(mut request: Request, env: Env) -> worker::Res
         if let Err(error) = validate_admin_request(&request, &env, &db, &config, now).await {
             return client_management_error_json(&error);
         }
-    } else {
+    } else if let Some(current) = current.as_ref() {
         let csrf_token = csrf_token_from_header(&request)?;
         if let Err(error) = validate_browser_session_mutation(
             &request,
             &env,
             &db,
             &config,
-            current
-                .as_ref()
-                .and_then(|current| current.session.client_id.as_deref()),
-            current
-                .as_ref()
-                .map(|current| current.session.id.as_str())
-                .unwrap_or_default(),
+            current.session.client_id.as_deref(),
+            current.session.id.as_str(),
             CSRF_ROUTE_FAMILY_ACCOUNT,
             csrf_token.as_deref(),
             now,
@@ -5966,6 +6566,10 @@ async fn passkey_register_options(mut request: Request, env: Env) -> worker::Res
         .await?
         {
             return oauth_error_json("invalid_request", error, 403);
+        }
+        let step_up_max_age = step_up_max_age_seconds(&env);
+        if !session_is_recent_for_step_up(current.session.created_at, now, step_up_max_age) {
+            return reauth_required_json(step_up_max_age);
         }
     }
     let (user_id, email, display_name) = match passkey_registration_subject(current.as_ref(), &body)
@@ -6221,6 +6825,10 @@ async fn passkey_register_verify(mut request: Request, env: Env) -> worker::Resu
         .await?
         {
             return oauth_error_json("invalid_request", error, 403);
+        }
+        let step_up_max_age = step_up_max_age_seconds(&env);
+        if !session_is_recent_for_step_up(current.session.created_at, now, step_up_max_age) {
+            return reauth_required_json(step_up_max_age);
         }
     }
     let authenticated_user_id = match admin_authorization.as_ref() {
@@ -6631,7 +7239,7 @@ async fn password_register(mut request: Request, env: Env) -> worker::Result<Res
         Ok(email) => email,
         Err(error) => return oauth_error_json("invalid_request", error, 400),
     };
-    if let Err(error) = validate_local_auth_password(&body.password) {
+    if let Err(error) = validate_local_auth_password_for_email(&body.password, &email) {
         return oauth_error_json("invalid_request", error, 400);
     }
     let display_name = match body
@@ -6709,6 +7317,10 @@ async fn password_register(mut request: Request, env: Env) -> worker::Result<Res
         .await?
         {
             return oauth_error_json("invalid_request", error, 403);
+        }
+        let step_up_max_age = step_up_max_age_seconds(&env);
+        if !session_is_recent_for_step_up(current.session.created_at, now, step_up_max_age) {
+            return reauth_required_json(step_up_max_age);
         }
     }
 
@@ -6927,64 +7539,6 @@ async fn password_login(mut request: Request, env: Env) -> worker::Result<Respon
 
     let credential_opt = get_local_credential(&db, &email).await?;
     if credential_opt.is_none() {
-        let allow_signup = binding_value_from_env(&env, "PASSWORD_ALLOW_SIGNUP")
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        if allow_signup {
-            if validate_local_auth_client_email_policy(&client, &email, false).is_err() {
-                let peppers = password_pepper_from_env(&env).map_err(worker_error)?;
-                password_dummy_verify_with_config(&peppers, &body.password).await?;
-                return oauth_error_json("invalid_grant", "invalid email or password", 401);
-            }
-            if let Err(error) = validate_local_auth_password(&body.password) {
-                return oauth_error_json("invalid_request", error, 400);
-            }
-            let Some(confirm_password) = body.confirm_password.as_deref() else {
-                return json_status(&serde_json::json!({"needConfirm": true}), 202);
-            };
-            if confirm_password != body.password {
-                return oauth_error_json("invalid_request", "passwords do not match", 400);
-            }
-            let existing_user = get_user_by_primary_email(&db, &email).await?;
-            let peppers = password_pepper_from_env(&env).map_err(worker_error)?;
-            let salt = random_token()?;
-            let password_hash =
-                password_hash_current(&body.password, &salt, peppers.current.value.as_slice())
-                    .await?;
-            // A matching email is not proof of control of an existing account.
-            // Signup may only create a new user; credential linking must use the
-            // authenticated registration route instead.
-            if local_auth_registration_user_id(None, existing_user.as_ref(), &email).is_err() {
-                return oauth_error_json("invalid_grant", "invalid email or password", 401);
-            }
-            let user_id = format!("usr_{}", random_token()?);
-            insert_passkey_user(&db, &user_id, &email, None, None, now).await?;
-            upsert_local_credential(
-                &db,
-                &email,
-                &user_id,
-                &password_hash,
-                &salt,
-                &peppers.current.id,
-                PASSWORD_PBKDF2_ITERATIONS,
-                now,
-            )
-            .await?;
-            upsert_local_auth_identity(&db, &user_id, &email, None, "password", now).await?;
-            let response = issue_local_auth_session_response(
-                &request,
-                &db,
-                &config,
-                &client.id.0,
-                &user_id,
-                &return_to,
-                "password.register",
-                "password_register",
-                now,
-            )
-            .await?;
-            return Ok(response);
-        }
         let peppers = password_pepper_from_env(&env).map_err(worker_error)?;
         password_dummy_verify_with_config(&peppers, &body.password).await?;
         return oauth_error_json("invalid_grant", "invalid email or password", 401);
@@ -7477,17 +8031,12 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
         .map(|v| v.trim().to_lowercase() == "true")
         .unwrap_or(false);
     let policy_ok = validate_local_auth_client_email_policy(&client, &email, true).is_ok();
-    let (mut user, ambiguous_email) = match get_user_by_verified_email(&db, &email).await? {
+    let (user, ambiguous_email) = match get_user_by_verified_email(&db, &email).await? {
         Ok(user) => (user, false),
         Err(_) => (None, true),
     };
-    // Pin the account at request time so a later-created account for the same email
-    // cannot capture the link (magic-link pre-hijack).
-    if user.is_none() && allow_signup && policy_ok && !ambiguous_email {
-        let new_user_id = format!("usr_{}", random_token()?);
-        insert_passkey_user(&db, &new_user_id, &email, None, None, now).await?;
-        user = get_user(&db, &new_user_id).await?;
-    }
+    // Defer user creation for new signups until the emailed link is confirmed so
+    // unauthenticated callers cannot squat emails or pollute zeroth_users.
     let user_id = user.as_ref().map(|user| user.id.clone());
     let token = random_token()?;
     let token_hash = hash_secret(&token);
@@ -7597,14 +8146,45 @@ async fn magic_link_confirm(request: Request, env: Env) -> worker::Result<Respon
     let config = server_config(&env, &url);
     let db = env.d1(D1_BINDING)?;
     let now = unix_timestamp_seconds();
+    let login_href = format!("{}/login", config.public_base_url.trim_end_matches('/'));
     let Some(token) = query_param(&url, "token").filter(|token| !token.trim().is_empty()) else {
+        if request_prefers_html(&request) {
+            let doc = render_browser_error_document(
+                "Invalid magic link",
+                "This sign-in link is incomplete",
+                "Request a fresh sign-in link from the login page.",
+                &login_href,
+                "Return to sign in",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(400));
+        }
         return oauth_error_json("invalid_request", "missing magic link token", 400);
     };
     let token_hash = hash_secret(token.trim());
     let Some(row) = get_magic_link(&db, &token_hash).await? else {
+        if request_prefers_html(&request) {
+            let doc = render_browser_error_document(
+                "Expired magic link",
+                "This sign-in link is invalid or has expired",
+                "Magic links can only be used once and expire shortly after they are sent. Request a new link to sign in.",
+                &login_href,
+                "Request a new link",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(400));
+        }
         return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
     };
     if let Err(error) = validate_magic_link(&row, now) {
+        if request_prefers_html(&request) {
+            let doc = render_browser_error_document(
+                "Expired magic link",
+                "This sign-in link can no longer be used",
+                &format!("{error}. Request a fresh sign-in link to continue."),
+                &login_href,
+                "Request a new link",
+            );
+            return with_confirmation_document_headers(Response::from_html(doc)?.with_status(400));
+        }
         return oauth_error_json("invalid_request", error, 400);
     }
     let secret = csrf_secret_from_env(&env).map_err(worker_error)?;
@@ -7718,7 +8298,10 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
     if let Err(error) = validate_local_auth_client_email_policy(&client, &row.email, true) {
         return oauth_error_json(&error.code, &error.description, 403);
     }
-    let (user_id, user_created) = match ensure_magic_link_user(&db, &row, now).await? {
+    let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let (user_id, user_created) = match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
         Ok(user) => user,
         Err(error) => return oauth_error_json("invalid_grant", error, 400),
     };
@@ -7726,6 +8309,13 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
         if user.disabled_at.is_some() {
             return oauth_error_json("invalid_request", "user is disabled", 403);
         }
+    }
+    let session_id = format!("sess_{}", random_token()?);
+    // Atomically claim the one-time magic link BEFORE creating a session or
+    // writing session.login audit evidence so concurrent submits cannot leave
+    // orphan active sessions.
+    if !consume_magic_link(&db, &token_hash, &user_id, &session_id, now).await? {
+        return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
     }
     if user_created {
         record_audit_event(
@@ -7741,20 +8331,18 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
         .await?;
     }
     upsert_local_auth_identity(&db, &user_id, &row.email, None, "magic_link", now).await?;
-    let issue = issue_local_auth_session(
+    let issue = issue_local_auth_session_with_id(
         &request,
         &db,
         &row.client_id,
         &user_id,
+        session_id,
         &row.return_to,
         "session.login",
         "magic_link",
         now,
     )
     .await?;
-    if !consume_magic_link(&db, &token_hash, &user_id, &issue.session_id, now).await? {
-        return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
-    }
     let return_to = url::Url::parse(&issue.return_to)
         .map_err(|e| worker_error(format!("invalid return_to: {e}")))?;
     let mut response = Response::redirect(return_to)?;
@@ -7776,6 +8364,27 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
     let config = server_config(&env, &url);
     let db = env.d1(D1_BINDING)?;
     let now = unix_timestamp_seconds();
+    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+        let subjects = [rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP,
+                window_seconds: 5 * 60,
+                max_attempts: 240,
+            },
+            ip.as_str(),
+        )];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+    }
     let Some(origin) = request_origin(&request)? else {
         return oauth_error_json("invalid_request", "Origin header is required", 403);
     };
@@ -7917,6 +8526,10 @@ async fn identity_link(request: Request, env: Env) -> worker::Result<Response> {
     .await?
     {
         return oauth_error_json("invalid_request", error, 403);
+    }
+    let step_up_max_age = step_up_max_age_seconds(&env);
+    if !session_is_recent_for_step_up(current.session.created_at, now, step_up_max_age) {
+        return reauth_required_json(step_up_max_age);
     }
 
     let Some(client_id) = current.session.client_id.as_deref() else {
@@ -8416,6 +9029,16 @@ fn known_route_path(path: &str) -> bool {
             | "/clients"
             | "/users"
             | "/events"
+            | "/audit"
+            | "/audit/events"
+            | "/audit/stream"
+            | "/audit/stream/ack"
+            | "/tenants"
+            | "/tenants/provisioning"
+            | "/tenants/google-directory"
+            | "/tenants/google-directory-config"
+            | "/tenants/google-directory-sync"
+            | "/service-clients"
             | "/routes"
             | "/.well-known/openid-configuration"
             | "/.well-known/oauth-authorization-server"
@@ -8431,7 +9054,17 @@ fn known_route_path(path: &str) -> bool {
             | "/account"
             | "/profile-menu.js"
             | "/profile-panel.js"
+            | "/ui.css"
+            | "/admin.css"
+            | "/yl-login.css"
+            | "/ui.js"
+            | "/admin.js"
+            | "/yl-login.js"
             | "/admin"
+            | "/admin/clients"
+            | "/admin/tenants"
+            | "/admin/service-clients"
+            | "/admin/setup"
             | "/authorize"
             | "/__zeroth/db/status"
             | "/__zeroth/db/ensure"
@@ -8440,11 +9073,13 @@ fn known_route_path(path: &str) -> bool {
             | "/oauth/revoke"
             | "/oauth/introspect"
             | "/userinfo"
+            | "/tokens"
             | "/session"
             | "/sessions"
             | "/profile"
             | "/identities/link"
             | "/identities"
+            | "/passkeys"
             | "/passkeys/register/options"
             | "/passkeys/register/verify"
             | "/passkeys/register/finish"
@@ -8453,6 +9088,7 @@ fn known_route_path(path: &str) -> bool {
             | "/passkeys/authenticate/finish"
             | "/password/register"
             | "/password/login"
+            | "/password/change"
             | "/wallet/challenge"
             | "/wallet/verify"
             | "/magic-links"
@@ -8461,7 +9097,8 @@ fn known_route_path(path: &str) -> bool {
             | "/magic-links/poll"
             | "/validate"
             | "/logout"
-    ) || quiet_browser_asset_path(path)
+    ) || path.starts_with("/scim/v2/")
+        || quiet_browser_asset_path(path)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -8623,6 +9260,13 @@ async fn delete_account(request: Request, env: Env) -> worker::Result<Response> 
     if let Err(error) = current.require_account_deletion_session() {
         return oauth_error_json(error.code, error.description, error.status);
     }
+    let step_up_max_age = step_up_max_age_seconds(&env);
+    if !current
+        .session_created_at
+        .is_some_and(|created_at| session_is_recent_for_step_up(created_at, now, step_up_max_age))
+    {
+        return reauth_required_json(step_up_max_age);
+    }
 
     let csrf_token = csrf_token_from_header(&request)?;
     if let Err(error) = validate_browser_session_mutation(
@@ -8653,7 +9297,7 @@ async fn delete_account(request: Request, env: Env) -> worker::Result<Response> 
         now,
     )
     .await?;
-    delete_user_account_data(&db, &current.user.id, event).await?;
+    delete_user_account_data(&db, &current, event, now).await?;
     let response = json(&serde_json::json!({ "ok": true }))?;
     let response = with_set_cookie(
         response,
@@ -8674,6 +9318,7 @@ const DELETE_ACCOUNT_DATA_SQL: &[&str] = &[
     "DELETE FROM zeroth_magic_links WHERE user_id = ?",
     "DELETE FROM zeroth_account_identities WHERE user_id = ?",
     "DELETE FROM zeroth_identities WHERE user_id = ?",
+    "DELETE FROM zeroth_tenant_audit_readers WHERE user_id = ?",
     "DELETE FROM zeroth_admin_memberships WHERE user_id = ?",
     "DELETE FROM zeroth_users WHERE id = ?",
 ];
@@ -8681,16 +9326,24 @@ const DELETE_ACCOUNT_DATA_SQL: &[&str] = &[
 #[cfg(target_arch = "wasm32")]
 async fn delete_user_account_data(
     db: &worker::d1::D1Database,
-    user_id: &str,
+    current: &CurrentAccount,
     event: (zeroth_audit::AuditEvent, Option<String>),
+    now: i32,
 ) -> worker::Result<()> {
-    let mut changes = Vec::new();
+    let account_guard = format!("account_{}", event.0.event_id);
+    let mut changes = vec![identity_account_auth_guard_statement(
+        db,
+        current,
+        &account_guard,
+        now,
+    )?];
     for statement in DELETE_ACCOUNT_DATA_SQL {
         changes.push(
             db.prepare(*statement)
-                .bind_refs(&[worker::d1::D1Type::Text(user_id)])?,
+                .bind_refs(&[worker::d1::D1Type::Text(&current.user.id)])?,
         );
     }
+    changes.push(identity_cleanup_guard_statement(db, &account_guard)?);
     audit_capture::commit(db, changes, &[event]).await
 }
 
@@ -8766,6 +9419,43 @@ async fn hosted_account(request: Request, env: Env) -> worker::Result<Response> 
     }
 
     let mut state = ZerothUiState::new(ui_config).with_product_name(product_name_from_env(&env));
+    state.show_admin_link = if let Some(current) = &current {
+        match get_admin_user_row(&db, &current.user.id, now).await? {
+            Some(admin_user) => {
+                admin_user_allowed(&env, &admin_user)
+                    || user_has_active_admin_membership(&db, &admin_user.id).await?
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+    if let Some(current) = &current {
+        let passkeys = list_passkey_credentials_for_user(&db, &current.user.id).await?;
+        state.passkeys = passkeys
+            .into_iter()
+            .map(|row| {
+                let transports =
+                    serde_json::from_str::<Vec<String>>(&row.transports_json).unwrap_or_default();
+                PasskeyUi {
+                    credential_id: row.credential_id,
+                    label: row.label,
+                    transports,
+                    backup_eligible: row.backup_eligible != 0,
+                    backup_state: row.backup_state != 0,
+                    created_at: Some(row.created_at.to_string()),
+                    last_used_at: row.last_used_at.map(|ts| ts.to_string()),
+                }
+            })
+            .collect();
+        state.has_password = if let Some(email) = current.user.primary_email.as_deref() {
+            get_local_credential(&db, email)
+                .await?
+                .is_some_and(|cred| cred.disabled_at.is_none() && cred.user_id == current.user.id)
+        } else {
+            false
+        };
+    }
     state.providers =
         provider_ui_rows_for_client(&db, &env, &identities, client.is_some(), client.as_ref())
             .await?;
@@ -8836,16 +9526,33 @@ async fn hosted_clients_admin(request: Request, env: Env) -> worker::Result<Resp
             {
                 return redirect_to_hosted_admin_login(&config, url.path());
             }
+            if request_prefers_html(&request) {
+                let account_href = format!("{}/account", config.public_base_url.trim_end_matches('/'));
+                let doc = render_browser_error_document(
+                    "Administrator access required",
+                    "Administrator access required",
+                    &error.description,
+                    &account_href,
+                    "Return to account",
+                );
+                return with_confirmation_document_headers(
+                    Response::from_html(doc)?.with_status(error.status),
+                );
+            }
 
             return client_management_error_json(&error);
         }
     }
 
-    if canonical_route_path(url.path()) == "/admin/service-clients" {
+    let path = canonical_route_path(url.path());
+    if path == "/admin/service-clients" {
         html(zeroth_ui::render_service_clients_admin_document(state))
-    } else if canonical_route_path(url.path()) == "/admin/tenants" {
+    } else if path == "/admin/tenants" {
         html(render_tenants_admin_document(state))
     } else {
+        if path == "/admin/clients" {
+            state.initial_section = "#clients".to_owned();
+        }
         html(render_clients_admin_document(state))
     }
 }
@@ -8855,12 +9562,51 @@ async fn hosted_admin_setup(request: Request, env: Env) -> worker::Result<Respon
     let url = request.url()?;
     let db = env.d1(D1_BINDING)?;
     let config = server_config(&env, &url);
-    if let Err(error) =
-        validate_admin_request(&request, &env, &db, &config, unix_timestamp_seconds()).await
-    {
+    let now = unix_timestamp_seconds();
+    if let Err(error) = validate_admin_request(&request, &env, &db, &config, now).await {
+        if request_prefers_html(&request) {
+            let current = current_session_from_request(&request, &env, &db, &config, now).await?;
+            if current.is_none()
+                && error.status == 401
+                && env_string(&env, "DEFAULT_LOGIN_CLIENT_ID").is_some()
+            {
+                return redirect_to_hosted_admin_login(&config, url.path());
+            }
+            let account_href = format!("{}/account", config.public_base_url.trim_end_matches('/'));
+            let doc = render_browser_error_document(
+                "Administrator access required",
+                "Administrator access required",
+                &error.description,
+                &account_href,
+                "Return to account",
+            );
+            return with_confirmation_document_headers(
+                Response::from_html(doc)?.with_status(error.status),
+            );
+        }
         return client_management_error_json(&error);
     }
     html(include_str!("../../../docs/enterprise-admin-setup.html").to_owned())
+}
+
+fn format_unix_utc(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let secs_of_day = seconds.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 fn audit_history_document(page: &AuditEventsResponse, url: &url::Url, can_export: bool) -> String {
@@ -8878,29 +9624,41 @@ fn audit_history_document(page: &AuditEventsResponse, url: &url::Url, can_export
             event.target_type.as_deref().unwrap_or("unknown"),
             event.target_id.as_deref().unwrap_or("unavailable")
         );
+        let formatted_time = format_unix_utc(i64::from(event.recorded_at));
         rows.push_str(&format!(r#"<tr><td><time data-audit-time="{}">{}</time><small><code>{}</code></small></td><td><strong>{}</strong><small>{}</small></td><td><code>{}</code></td><td><code>{}</code></td></tr>"#,
-            event.recorded_at, event.recorded_at, html_escape(&event.id), html_escape(&event.event_type), html_escape(&event.outcome), html_escape(&actor), html_escape(&target)));
+            event.recorded_at, formatted_time, html_escape(&event.id), html_escape(&event.event_type), html_escape(&event.outcome), html_escape(&actor), html_escape(&target)));
     }
     if rows.is_empty() {
         rows.push_str(
             "<tr><td colspan=\"4\" class=\"empty\">No events match these filters.</td></tr>",
         );
     }
-    let controls = [
-        ("event_type", "Action"),
-        ("actor_id", "Actor ID"),
-        ("outcome", "Outcome"),
-        ("from", "From (Unix seconds)"),
-        ("until", "Until (Unix seconds)"),
+    let selected_outcome = query_param(url, "outcome").unwrap_or_default();
+    let outcome_options = [
+        ("", "All outcomes"),
+        ("success", "Success"),
+        ("failure", "Failure"),
+        ("denied", "Denied"),
+        ("error", "Error"),
+        ("unknown", "Unknown"),
     ]
     .into_iter()
-    .map(|(name, label)| {
-        format!(
-            r#"<label>{label}<input name="{name}" value="{}"></label>"#,
-            html_escape(&query_param(url, name).unwrap_or_default())
-        )
+    .map(|(value, label)| {
+        let selected = if selected_outcome == value { " selected" } else { "" };
+        format!(r#"<option value="{value}"{selected}>{label}</option>"#)
     })
     .collect::<String>();
+    let controls = format!(
+        r#"<label>Action<input name="event_type" value="{}" placeholder="e.g. session.login"></label><label>Actor ID<input name="actor_id" value="{}"></label><label>Outcome<select name="outcome">{outcome_options}</select></label><label>From (Unix seconds)<input name="from" value="{}" inputmode="numeric"></label><label>Until (Unix seconds)<input name="until" value="{}" inputmode="numeric"></label>"#,
+        html_escape(&query_param(url, "event_type").unwrap_or_default()),
+        html_escape(&query_param(url, "actor_id").unwrap_or_default()),
+        html_escape(&query_param(url, "from").unwrap_or_default()),
+        html_escape(&query_param(url, "until").unwrap_or_default()),
+    );
+    let clear_href = format!(
+        "/audit?organization_id={}",
+        urlencoding::encode(&organization)
+    );
     let link = |key: &str, value: &str| {
         let mut next = url.clone();
         next.set_fragment(None);
@@ -8929,8 +9687,9 @@ fn audit_history_document(page: &AuditEventsResponse, url: &url::Url, can_export
         "<span class=\"muted\">Read access · export permission required for CSV</span>".into()
     };
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Audit history · {escaped}</title><style>{}</style></head><body><header><p>Zeroth / Corporate audit history</p></header><main><h1>Audit history</h1><p class="muted">Organization <code>{escaped}</code> · This view includes only authorized organization events.</p><form method="get"><input type="hidden" name="organization_id" value="{escaped}">{controls}<button type="submit">Apply filters</button></form><div class="history"><table><thead><tr><th>Recorded time / event ID</th><th>Action / outcome</th><th>Actor</th><th>Target</th></tr></thead><tbody>{rows}</tbody></table></div><nav aria-label="Audit pagination">{export}{next}</nav><p class="muted">Up to 100 events per page. Times use UTC. Legacy history with unknown organization ownership is available only to deployment operators.</p></main><script>for(const el of document.querySelectorAll('[data-audit-time]')){{const date=new Date(Number(el.dataset.auditTime)*1000);if(!Number.isNaN(date.getTime())){{el.textContent=date.toISOString().replace('T',' ').replace('.000Z',' UTC');}}}}</script></body></html>"#,
-        include_str!("audit_view.css")
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Audit history · {escaped}</title><style>{}</style></head><body><header><p><a href="/admin">← Admin</a> · <a href="/account">Account</a> · Zeroth / Corporate audit history</p></header><main><h1>Audit history</h1><p class="muted">Organization <code>{escaped}</code> · This view includes only authorized organization events.</p><form method="get"><input type="hidden" name="organization_id" value="{escaped}">{controls}<button type="submit">Apply filters</button><a class="button" href="{}">Clear filters</a></form><div class="history"><table><thead><tr><th>Recorded time / event ID</th><th>Action / outcome</th><th>Actor</th><th>Target</th></tr></thead><tbody>{rows}</tbody></table></div><nav aria-label="Audit pagination">{export}{next}</nav><p class="muted">Up to 100 events per page. Times use UTC. Legacy history with unknown organization ownership is available only to deployment operators.</p></main></body></html>"#,
+        include_str!("audit_view.css"),
+        html_escape(&clear_href)
     )
 }
 
@@ -8970,6 +9729,17 @@ async fn authorize(request: Request, env: Env) -> worker::Result<Response> {
             return Response::redirect(redirect_url);
         }
         return auth_error_json(&error, 400);
+    }
+    if matches!(
+        authorization_request.prompt,
+        AuthorizationPrompt::Consent | AuthorizationPrompt::SelectAccount
+    ) {
+        return redirect_to_authorization_request_error(
+            &authorization_request,
+            &config.issuer().issuer,
+            "invalid_request",
+            "requested prompt value is not supported",
+        );
     }
     let provider_id = match optional_provider_id_from_url(&url) {
         Ok(provider_id) => provider_id,
@@ -9295,8 +10065,10 @@ async fn hosted_authorization_document(
 
     let mut ui_config = ui_config_from_authorization_request(&config, authorization_request);
     // Local authentication creates the browser session first. Return through the
-    // original authorization request so that it can issue the OAuth code.
-    ui_config.return_to = Some(url.to_string());
+    // original authorization request so that it can issue the OAuth code. When
+    // prompt=login was requested, replace prompt=login with a tight max_age so
+    // completing local authentication succeeds instead of looping back to login.
+    ui_config.return_to = Some(local_auth_return_to_url(url, authorization_request));
     ui_config.link_identities = false;
     ui_config.csrf_token = current.as_ref().and_then(|current| {
         csrf_secret_from_env(env)
@@ -10214,7 +10986,38 @@ fn magic_link_webhook_url_valid(value: &str) -> bool {
     let Ok(url) = url::Url::parse(value.trim()) else {
         return false;
     };
-    url.scheme() == "https" && url.host_str().is_some()
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let lower = host.to_ascii_lowercase();
+            !lower.is_empty()
+                && lower != "localhost"
+                && !lower.ends_with(".localhost")
+                && !lower.ends_with(".local")
+                && !lower.ends_with(".internal")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast())
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let segments = ip.segments();
+            let unique_local = (segments[0] & 0xfe00) == 0xfc00;
+            let link_local = (segments[0] & 0xffc0) == 0xfe80;
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || unique_local
+                || link_local)
+        }
+        None => false,
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -10359,6 +11162,8 @@ fn session_ui_rows(sessions: &[SessionRow], current_session_id: &str) -> Vec<Ses
             current: session.id == current_session_id,
             created_at: Some(session.created_at.to_string()),
             expires_at: Some(session.expires_at.to_string()),
+            last_used_at: session.last_used_at.map(|ts| ts.to_string()),
+            user_agent: session.user_agent.clone(),
         })
         .collect()
 }
@@ -10392,6 +11197,10 @@ fn client_admin_ui_from_row(row: ClientRow) -> Result<ClientAdminUi, String> {
         visible_login_methods: response.visible_login_methods,
         disabled: response.disabled,
         has_secret: response.has_secret,
+        has_previous_secret: response.has_previous_secret,
+        previous_secret_expires_at: response
+            .previous_secret_expires_at
+            .map(|ts| ts.to_string()),
     })
 }
 
@@ -10584,13 +11393,49 @@ fn html(document: String) -> worker::Result<Response> {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn static_text_asset(body: &str, content_type: &str) -> worker::Result<Response> {
+    let response = Response::ok(body.to_owned())?;
+    response.headers().set("Content-Type", content_type)?;
+    response
+        .headers()
+        .set("Cache-Control", "public, max-age=300")?;
+    Ok(response)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn request_prefers_html(request: &Request) -> bool {
+    request_header(request, "Accept")
+        .ok()
+        .flatten()
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/html"))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn render_browser_error_document(
+    title: &str,
+    heading: &str,
+    message: &str,
+    cta_href: &str,
+    cta_label: &str,
+) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{font:16px/1.5 system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:2rem}}main{{max-width:32rem;margin:4rem auto;background:#fff;border:1px solid #cbd5e1;border-radius:1rem;padding:2rem;box-shadow:0 10px 30px rgba(15,23,42,.08)}}h1{{margin-top:0;font-size:1.5rem}}p{{margin:0 0 1.25rem;color:#334155}}a{{display:inline-block;border-radius:.75rem;padding:.75rem 1.1rem;text-decoration:none;font:inherit;font-weight:600;background:#0f172a;color:#fff}}a:focus-visible{{outline:2px solid #0969da;outline-offset:2px}}</style></head><body><main role=\"alert\"><h1>{}</h1><p>{}</p><a href=\"{}\">{}</a></main></body></html>",
+        html_escape(title),
+        html_escape(heading),
+        html_escape(message),
+        html_escape(cta_href),
+        html_escape(cta_label),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
 fn with_confirmation_document_headers(response: Response) -> worker::Result<Response> {
     response.headers().set("Cache-Control", "no-store")?;
     response.headers().set("Referrer-Policy", "no-referrer")?;
     response.headers().set("X-Frame-Options", "DENY")?;
     response.headers().set(
         "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     )?;
     Ok(response)
 }
@@ -10616,7 +11461,7 @@ fn render_confirmation_document(
         })
         .collect::<String>();
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{font:16px/1.5 system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:2rem}}main{{max-width:32rem;margin:4rem auto;background:#fff;border:1px solid #cbd5e1;border-radius:1rem;padding:2rem;box-shadow:0 10px 30px rgba(15,23,42,.08)}}h1{{margin-top:0;font-size:1.5rem}}p{{margin:0 0 1rem}}form{{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}}button,a{{border-radius:.75rem;padding:.75rem 1rem;text-decoration:none;font:inherit}}button{{border:0;background:#0f172a;color:#fff;cursor:pointer}}a{{border:1px solid #cbd5e1;color:#0f172a;background:#fff}}</style></head><body><main><h1>{}</h1><p>{}</p><form id=\"cf\" method=\"post\" action=\"{}\">{}<button type=\"submit\">{}</button><a href=\"{}\">Cancel</a></form><div id=\"done\" style=\"display:none\"><p>You can close this window.</p></div></main><script>document.getElementById(\"cf\").addEventListener(\"submit\",async function(e){{e.preventDefault();const btn=this.querySelector(\"button[type=submit]\");if(btn)btn.disabled=true;try{{const r=await fetch(this.action,{{method:\"POST\",credentials:\"include\",redirect:\"manual\",body:new FormData(this)}});if(r.ok||r.type===\"opaqueredirect\"){{this.style.display=\"none\";document.getElementById(\"done\").style.display=\"\";return;}}}}catch(_){{}}if(btn)btn.disabled=false;}});</script></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{font:16px/1.5 system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:2rem}}main{{max-width:32rem;margin:4rem auto;background:#fff;border:1px solid #cbd5e1;border-radius:1rem;padding:2rem;box-shadow:0 10px 30px rgba(15,23,42,.08)}}h1{{margin-top:0;font-size:1.5rem}}p{{margin:0 0 1.25rem;color:#334155}}form{{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}}button,a{{border-radius:.75rem;padding:.75rem 1.1rem;text-decoration:none;font:inherit;font-weight:600}}button{{border:0;background:#0f172a;color:#fff;cursor:pointer}}button:focus-visible,a:focus-visible{{outline:2px solid #0969da;outline-offset:2px}}a{{border:1px solid #cbd5e1;color:#0f172a;background:#fff}}</style></head><body><main><h1>{}</h1><p>{}</p><form id=\"cf\" method=\"post\" action=\"{}\">{}<button type=\"submit\">{}</button><a href=\"{}\">Cancel</a></form></main></body></html>",
         html_escape(title),
         html_escape(heading),
         html_escape(message),
@@ -10739,7 +11584,8 @@ async fn get_registered_client(
     let args = [worker::d1::D1Type::Text(client_id)];
     let row = db
         .prepare(
-            "SELECT id, name, secret_hash, redirect_uris_json, allowed_origins_json,
+            "SELECT id, name, secret_hash, previous_secret_hash, previous_secret_expires_at,
+                    redirect_uris_json, allowed_origins_json,
                     allowed_email_domains_json, enterprise_provider, issuer_token_audience,
                     issuer_token_ttl_seconds, account_sharing_mode, account_tenant_id,
                     visible_login_methods_json, confidential, disabled_at
@@ -10764,7 +11610,8 @@ async fn get_client_row_for_admin(
 ) -> worker::Result<Option<ClientRow>> {
     let args = [worker::d1::D1Type::Text(client_id)];
     db.prepare(
-        "SELECT id, name, secret_hash, redirect_uris_json, allowed_origins_json,
+        "SELECT id, name, secret_hash, previous_secret_hash, previous_secret_expires_at,
+                redirect_uris_json, allowed_origins_json,
                 allowed_email_domains_json, enterprise_provider, issuer_token_audience,
                 issuer_token_ttl_seconds, account_sharing_mode, account_tenant_id,
                 visible_login_methods_json, confidential, disabled_at
@@ -10781,7 +11628,8 @@ async fn get_client_row_for_admin(
 async fn list_client_rows_for_admin(db: &worker::d1::D1Database) -> worker::Result<Vec<ClientRow>> {
     let args = [worker::d1::D1Type::Integer(CLIENT_LIST_LIMIT)];
     db.prepare(
-        "SELECT id, name, secret_hash, redirect_uris_json, allowed_origins_json,
+        "SELECT id, name, secret_hash, previous_secret_hash, previous_secret_expires_at,
+                redirect_uris_json, allowed_origins_json,
                 allowed_email_domains_json, enterprise_provider, issuer_token_audience,
                 issuer_token_ttl_seconds, account_sharing_mode, account_tenant_id,
                 visible_login_methods_json, confidential, disabled_at
@@ -11214,10 +12062,6 @@ async fn count_identities_for_user(
     db: &worker::d1::D1Database,
     user_id: &str,
 ) -> worker::Result<i32> {
-    let args = [
-        worker::d1::D1Type::Text(user_id),
-        worker::d1::D1Type::Text(user_id),
-    ];
     let row = db
         .prepare(
             "SELECT COUNT(*) AS count
@@ -11229,9 +12073,25 @@ async fn count_identities_for_user(
                  SELECT provider_id, provider_subject
                  FROM zeroth_identities
                  WHERE user_id = ?
-             )",
+             ) ids
+             WHERE (ids.provider_id != 'passkey' OR EXISTS (
+                 SELECT 1 FROM zeroth_passkey_credentials pk
+                 WHERE pk.credential_id = ids.provider_subject
+                   AND pk.user_id = ?
+                   AND pk.disabled_at IS NULL
+             ))
+             AND (ids.provider_id != 'zeroth' OR EXISTS (
+                 SELECT 1 FROM zeroth_local_credentials lc
+                 WHERE lc.user_id = ?
+                   AND lc.disabled_at IS NULL
+             ))",
         )
-        .bind_refs(&args)?
+        .bind_refs(&[
+            worker::d1::D1Type::Text(user_id),
+            worker::d1::D1Type::Text(user_id),
+            worker::d1::D1Type::Text(user_id),
+            worker::d1::D1Type::Text(user_id),
+        ])?
         .first::<IdentityCountRow>(None)
         .await?;
     Ok(row.map(|row| row.count).unwrap_or(0))
@@ -11244,13 +12104,25 @@ const IDENTITY_DELETE_GUARD_SQL: &str = "INSERT INTO zeroth_audit_write_guards(i
           UNION ALL SELECT user_id FROM zeroth_identities WHERE user_id=?2 AND provider_id=?3 AND provider_subject=?4))
       AND (SELECT COUNT(*) FROM (
           SELECT provider_id,provider_subject FROM zeroth_account_identities WHERE user_id=?2
-          UNION SELECT provider_id,provider_subject FROM zeroth_identities WHERE user_id=?2)) > 1
+          UNION SELECT provider_id,provider_subject FROM zeroth_identities WHERE user_id=?2) ids
+          WHERE NOT (ids.provider_id=?3 AND ids.provider_subject=?4)
+            AND (ids.provider_id != 'passkey' OR EXISTS (
+                SELECT 1 FROM zeroth_passkey_credentials pk
+                WHERE pk.credential_id = ids.provider_subject AND pk.user_id = ?2 AND pk.disabled_at IS NULL))
+            AND (ids.provider_id != 'zeroth' OR EXISTS (
+                SELECT 1 FROM zeroth_local_credentials lc
+                WHERE lc.user_id = ?2 AND lc.disabled_at IS NULL))
+      ) >= 1
     THEN 1 ELSE 0 END";
 const DELETE_ACCOUNT_IDENTITY_SQL: &str = "DELETE FROM zeroth_account_identities WHERE user_id=?1 AND provider_id=?2 AND provider_subject=?3";
 const DELETE_LEGACY_IDENTITY_SQL: &str =
     "DELETE FROM zeroth_identities WHERE user_id=?1 AND provider_id=?2 AND provider_subject=?3";
 const DISABLE_OWN_PASSKEY_SQL: &str = "UPDATE zeroth_passkey_credentials
     SET disabled_at=COALESCE(disabled_at,?1),updated_at=?1 WHERE credential_id=?2 AND user_id=?3";
+const DISABLE_OWN_LOCAL_CREDENTIAL_SQL: &str = "UPDATE zeroth_local_credentials
+    SET disabled_at=COALESCE(disabled_at,?1),updated_at=?1 WHERE user_id=?2";
+const RENAME_OWN_PASSKEY_SQL: &str = "UPDATE zeroth_passkey_credentials
+    SET label=?1,updated_at=?2 WHERE credential_id=?3 AND user_id=?4 AND disabled_at IS NULL";
 const IDENTITY_ACTIVE_USER_GUARD_SQL: &str = "INSERT INTO zeroth_audit_write_guards(id,valid)
     SELECT ?1, CASE WHEN EXISTS (SELECT 1 FROM zeroth_users WHERE id=?2 AND disabled_at IS NULL) THEN 1 ELSE 0 END";
 const IDENTITY_ACCOUNT_AUTH_GUARD_SQL: &str = "INSERT INTO zeroth_audit_write_guards(id,valid)
@@ -11277,6 +12149,18 @@ fn identity_account_auth_guard_sql() -> String {
         .replace("?2", "?4")
         .replace("?1", "?2");
     IDENTITY_ACCOUNT_AUTH_GUARD_SQL.replace("{lifecycle_active}", &lifecycle)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn disable_local_credential_statement(
+    db: &worker::d1::D1Database,
+    user_id: &str,
+    now: i32,
+) -> worker::Result<worker::d1::D1PreparedStatement> {
+    db.prepare(DISABLE_OWN_LOCAL_CREDENTIAL_SQL).bind_refs(&[
+        worker::d1::D1Type::Integer(now),
+        worker::d1::D1Type::Text(user_id),
+    ])
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -11887,12 +12771,30 @@ async fn cleanup_expired_magic_links(db: &worker::d1::D1Database, now: i32) -> w
 async fn ensure_magic_link_user(
     db: &worker::d1::D1Database,
     row: &MagicLinkRow,
-    _now: i32,
+    allow_signup: bool,
+    now: i32,
 ) -> worker::Result<Result<(String, bool), String>> {
     let Some(user_id) = row.user_id.as_deref() else {
-        return Ok(Err(
-            "magic link has no account binding; request a new link".to_owned()
-        ));
+        if !allow_signup {
+            return Ok(Err(
+                "magic link has no account binding; request a new link".to_owned(),
+            ));
+        }
+        match get_user_by_verified_email(db, &row.email).await? {
+            Ok(None) => {
+                // Always create a brand-new account at confirmation time so a
+                // signup link never blesses an attacker's pre-existing unverified
+                // password/passkey account with the victim's mailbox proof.
+                let new_user_id = format!("usr_{}", random_token()?);
+                insert_passkey_user(db, &new_user_id, &row.email, None, None, now).await?;
+                return Ok(Ok((new_user_id, true)));
+            }
+            Ok(Some(_)) | Err(_) => {
+                return Ok(Err(
+                    "magic link account binding changed; request a new link".to_owned(),
+                ));
+            }
+        }
     };
     match get_user_by_verified_email(db, &row.email).await? {
         Ok(Some(user)) if user.id == user_id && user.disabled_at.is_none() => {
@@ -13878,7 +14780,7 @@ async fn get_session(
 ) -> worker::Result<Option<SessionRow>> {
     let args = [worker::d1::D1Type::Text(session_id)];
     db.prepare(
-        "SELECT id, user_id, client_id, created_at, expires_at, revoked_at, user_agent, ip_hash, auth_provider, auth_policy_hash
+        "SELECT id, user_id, client_id, created_at, expires_at, last_used_at, revoked_at, user_agent, ip_hash, auth_provider, auth_policy_hash
          FROM zeroth_sessions
          WHERE id = ?
          LIMIT 1",
@@ -13900,7 +14802,7 @@ async fn list_active_sessions_for_user(
         worker::d1::D1Type::Integer(SESSION_LIST_LIMIT),
     ];
     db.prepare(
-        "SELECT id, user_id, client_id, created_at, expires_at, revoked_at, user_agent, ip_hash, auth_provider, auth_policy_hash
+        "SELECT id, user_id, client_id, created_at, expires_at, last_used_at, revoked_at, user_agent, ip_hash, auth_provider, auth_policy_hash
          FROM zeroth_sessions
          WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
          ORDER BY created_at DESC
@@ -13966,6 +14868,52 @@ async fn revoke_session_with_audit(
         // another user's session was revoked.
         event.0.outcome = zeroth_audit::AuditOutcome::Unknown;
     }
+    commit_credential_transition(db, changes, &event).await
+}
+
+const REVOKE_OTHER_SESSIONS_SQL: &str = "UPDATE zeroth_sessions
+    SET revoked_at = COALESCE(revoked_at, ?1)
+    WHERE user_id = ?2 AND id != ?3 AND revoked_at IS NULL";
+const REVOKE_OTHER_SESSIONS_REFRESH_SQL: &str = "UPDATE zeroth_refresh_tokens
+    SET revoked_at = COALESCE(revoked_at, ?1)
+    WHERE user_id = ?2 AND (session_id IS NULL OR session_id != ?3) AND revoked_at IS NULL";
+
+#[cfg(target_arch = "wasm32")]
+async fn revoke_other_sessions_with_audit(
+    db: &worker::d1::D1Database,
+    request: &Request,
+    user_id: &str,
+    keep_session_id: &str,
+    client_id: Option<&str>,
+    event_type: &str,
+    now: i32,
+) -> worker::Result<()> {
+    use worker::d1::D1Type as V;
+    let actor = audit_capture::actor_from_user(Some(user_id)).map_err(worker_error)?;
+    let event = prepare_audit_event(
+        db,
+        Some(request),
+        Some(actor),
+        event_type,
+        Some(user_id),
+        client_id,
+        None,
+        serde_json::json!({}),
+        now,
+    )
+    .await?;
+    let changes = vec![
+        db.prepare(REVOKE_OTHER_SESSIONS_SQL).bind_refs(&[
+            V::Integer(now),
+            V::Text(user_id),
+            V::Text(keep_session_id),
+        ])?,
+        db.prepare(REVOKE_OTHER_SESSIONS_REFRESH_SQL).bind_refs(&[
+            V::Integer(now),
+            V::Text(user_id),
+            V::Text(keep_session_id),
+        ])?,
+    ];
     commit_credential_transition(db, changes, &event).await
 }
 
@@ -14063,6 +15011,7 @@ async fn current_account_from_request(
             user,
             client_id: Some(claims.aud),
             session_id: claims.sid,
+            session_created_at: None,
             scope: claims.scope,
             access_token: true,
         }));
@@ -14080,6 +15029,7 @@ async fn current_account_from_request(
     Ok(Ok(CurrentAccount {
         client_id: current.session.client_id.clone(),
         session_id: Some(current.session.id.clone()),
+        session_created_at: Some(current.session.created_at),
         user: current.user,
         scope: None,
         access_token: false,
@@ -15029,32 +15979,42 @@ async fn token_exchange_form_from_request(
             })?
             .as_deref(),
     )?;
-    let form = request.form_data().await.map_err(|error| {
-        TokenExchangeError::invalid_request(format!("could not parse token request form: {error}"))
-    })?;
+    let form = read_bounded_form_fields(request, OAUTH_FORM_BODY_LIMIT)
+        .await
+        .map_err(TokenExchangeError::invalid_request)?;
+    let optional_field = |name: &str| {
+        form.get(name)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let required_field = |name: &str| {
+        optional_field(name)
+            .ok_or_else(|| TokenExchangeError::invalid_request(format!("missing {name}")))
+    };
     let (client_id, client_auth) = token_client_auth(
-        optional_form_field(&form, "client_id"),
-        optional_form_field(&form, "client_secret"),
+        optional_field("client_id"),
+        optional_field("client_secret"),
         basic_auth,
     )?;
 
     Ok(TokenExchangeForm {
-        grant_type: required_form_field(&form, "grant_type")?,
+        grant_type: required_field("grant_type")?,
         client_id,
         client_auth,
-        redirect_uri: optional_form_field(&form, "redirect_uri"),
-        code: optional_form_field(&form, "code"),
-        code_verifier: optional_form_field(&form, "code_verifier"),
-        refresh_token: optional_form_field(&form, "refresh_token"),
-        scope: optional_form_field(&form, "scope"),
-        subject_token: optional_form_field(&form, "subject_token")
-            .or_else(|| optional_form_field(&form, "identity_token"))
-            .or_else(|| optional_form_field(&form, "access_token")),
-        subject_token_type: optional_form_field(&form, "subject_token_type"),
-        provider: optional_form_field(&form, "provider"),
-        provider_client_id: optional_form_field(&form, "provider_client_id")
-            .or_else(|| optional_form_field(&form, "apple_client_id")),
-        nonce: optional_form_field(&form, "nonce"),
+        redirect_uri: optional_field("redirect_uri"),
+        code: optional_field("code"),
+        code_verifier: optional_field("code_verifier"),
+        refresh_token: optional_field("refresh_token"),
+        scope: optional_field("scope"),
+        subject_token: optional_field("subject_token")
+            .or_else(|| optional_field("identity_token"))
+            .or_else(|| optional_field("access_token")),
+        subject_token_type: optional_field("subject_token_type"),
+        provider: optional_field("provider"),
+        provider_client_id: optional_field("provider_client_id")
+            .or_else(|| optional_field("apple_client_id")),
+        nonce: optional_field("nonce"),
     })
 }
 
@@ -15073,22 +16033,30 @@ async fn token_revocation_form_from_request(
             })?
             .as_deref(),
     )?;
-    let form = request.form_data().await.map_err(|error| {
-        TokenExchangeError::invalid_request(format!(
-            "could not parse revocation request form: {error}"
-        ))
-    })?;
+    let form = read_bounded_form_fields(request, OAUTH_FORM_BODY_LIMIT)
+        .await
+        .map_err(TokenExchangeError::invalid_request)?;
+    let optional_field = |name: &str| {
+        form.get(name)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let required_field = |name: &str| {
+        optional_field(name)
+            .ok_or_else(|| TokenExchangeError::invalid_request(format!("missing {name}")))
+    };
     let (client_id, client_auth) = token_client_auth(
-        optional_form_field(&form, "client_id"),
-        optional_form_field(&form, "client_secret"),
+        optional_field("client_id"),
+        optional_field("client_secret"),
         basic_auth,
     )?;
 
     Ok(TokenRevocationForm {
         client_id,
         client_auth,
-        token: required_form_field(&form, "token")?,
-        token_type_hint: optional_form_field(&form, "token_type_hint"),
+        token: required_field("token")?,
+        token_type_hint: optional_field("token_type_hint"),
     })
 }
 
@@ -15107,22 +16075,30 @@ async fn token_introspection_form_from_request(
             })?
             .as_deref(),
     )?;
-    let form = request.form_data().await.map_err(|error| {
-        TokenExchangeError::invalid_request(format!(
-            "could not parse introspection request form: {error}"
-        ))
-    })?;
+    let form = read_bounded_form_fields(request, OAUTH_FORM_BODY_LIMIT)
+        .await
+        .map_err(TokenExchangeError::invalid_request)?;
+    let optional_field = |name: &str| {
+        form.get(name)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let required_field = |name: &str| {
+        optional_field(name)
+            .ok_or_else(|| TokenExchangeError::invalid_request(format!("missing {name}")))
+    };
     let (client_id, client_auth) = token_client_auth(
-        optional_form_field(&form, "client_id"),
-        optional_form_field(&form, "client_secret"),
+        optional_field("client_id"),
+        optional_field("client_secret"),
         basic_auth,
     )?;
 
     Ok(TokenIntrospectionForm {
         client_id,
         client_auth,
-        token: required_form_field(&form, "token")?,
-        token_type_hint: optional_form_field(&form, "token_type_hint"),
+        token: required_field("token")?,
+        token_type_hint: optional_field("token_type_hint"),
     })
 }
 
@@ -15258,18 +16234,6 @@ async fn admin_user_patch_from_request(
     })
 }
 
-#[cfg(target_arch = "wasm32")]
-fn required_form_field(form: &FormData, name: &str) -> Result<String, TokenExchangeError> {
-    form.get_field(name)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| TokenExchangeError::invalid_request(format!("missing {name}")))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn optional_form_field(form: &FormData, name: &str) -> Option<String> {
-    form.get_field(name).filter(|value| !value.is_empty())
-}
-
 fn token_client_auth(
     form_client_id: Option<String>,
     form_client_secret: Option<String>,
@@ -15391,10 +16355,43 @@ fn validate_token_exchange_form(form: &TokenExchangeForm) -> Result<(), TokenExc
     Ok(())
 }
 
+fn narrow_refresh_token_scope(
+    granted_scope: &str,
+    requested_scope: Option<&str>,
+) -> Result<String, TokenExchangeError> {
+    let Some(requested) = requested_scope.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(granted_scope.to_owned());
+    };
+    let granted = granted_scope.split_whitespace().collect::<Vec<_>>();
+    let mut narrowed = Vec::new();
+    for scope in requested.split_whitespace() {
+        if !granted.contains(&scope) {
+            return Err(TokenExchangeError {
+                code: "invalid_scope".to_owned(),
+                description: format!("requested scope '{scope}' exceeds original grant"),
+            });
+        }
+        if !narrowed.contains(&scope) {
+            narrowed.push(scope);
+        }
+    }
+    Ok(narrowed.join(" "))
+}
+
+#[cfg(test)]
 fn validate_token_client_auth(
     registered_client: &RegisteredClient,
     client_id: &str,
     client_auth: &ClientAuth,
+) -> Result<(), TokenExchangeError> {
+    validate_token_client_auth_at(registered_client, client_id, client_auth, 0)
+}
+
+fn validate_token_client_auth_at(
+    registered_client: &RegisteredClient,
+    client_id: &str,
+    client_auth: &ClientAuth,
+    now: i32,
 ) -> Result<(), TokenExchangeError> {
     if registered_client.client.id.0 != client_id {
         return Err(TokenExchangeError::invalid_client(
@@ -15422,7 +16419,17 @@ fn validate_token_client_auth(
             "confidential client is missing secret_hash",
         ));
     };
-    if !client_secret_matches(secret_hash, client_secret) {
+    let primary_match = client_secret_matches(secret_hash, client_secret);
+    let previous_match = registered_client
+        .previous_secret_hash
+        .as_deref()
+        .filter(|_| {
+            registered_client
+                .previous_secret_expires_at
+                .is_some_and(|exp| exp > now)
+        })
+        .is_some_and(|prev_hash| client_secret_matches(prev_hash, client_secret));
+    if !(primary_match || previous_match) {
         return Err(TokenExchangeError::invalid_client(
             "client_secret did not match registered client",
         ));
@@ -15431,10 +16438,20 @@ fn validate_token_client_auth(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_introspection_client_auth(
     registered_client: &RegisteredClient,
     client_id: &str,
     client_auth: &ClientAuth,
+) -> Result<(), TokenExchangeError> {
+    validate_introspection_client_auth_at(registered_client, client_id, client_auth, 0)
+}
+
+fn validate_introspection_client_auth_at(
+    registered_client: &RegisteredClient,
+    client_id: &str,
+    client_auth: &ClientAuth,
+    now: i32,
 ) -> Result<(), TokenExchangeError> {
     if !registered_client.client.confidential {
         return Err(TokenExchangeError::invalid_client(
@@ -15442,7 +16459,7 @@ fn validate_introspection_client_auth(
         ));
     }
 
-    validate_token_client_auth(registered_client, client_id, client_auth)
+    validate_token_client_auth_at(registered_client, client_id, client_auth, now)
 }
 
 fn validate_token_revocation_form(form: &TokenRevocationForm) -> Result<(), TokenExchangeError> {
@@ -15881,7 +16898,14 @@ async fn introspection_response_for_token(
 ) -> worker::Result<TokenIntrospectionResponse> {
     if form.token_type_hint.as_deref() != Some("refresh_token") {
         if let Ok(claims) = verify_zeroth_access_token(&form.token, config, jwks, now) {
-            return introspection_response_for_access_token_claims(db, env, &claims, now).await;
+            return introspection_response_for_access_token_claims(
+                db,
+                env,
+                &claims,
+                &form.client_id,
+                now,
+            )
+            .await;
         }
     }
 
@@ -15901,13 +16925,21 @@ async fn introspection_response_for_token(
     Ok(TokenIntrospectionResponse::inactive())
 }
 
+fn access_token_claims_match_introspecting_client(claims: &JwtClaims, client_id: &str) -> bool {
+    claims.aud == client_id && claims.client_id.as_deref() == Some(client_id)
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn introspection_response_for_access_token_claims(
     db: &worker::d1::D1Database,
     env: &Env,
     claims: &JwtClaims,
+    client_id: &str,
     now: i32,
 ) -> worker::Result<TokenIntrospectionResponse> {
+    if !access_token_claims_match_introspecting_client(claims, client_id) {
+        return Ok(TokenIntrospectionResponse::inactive());
+    }
     let Some(user) = get_user(db, &claims.sub).await? else {
         return Ok(TokenIntrospectionResponse::inactive());
     };
@@ -16117,6 +17149,14 @@ fn validate_client_upsert_request(
         request.client_secret.as_deref(),
         request.secret_hash.as_deref(),
     )?;
+    let rotate_secret_grace_seconds = match request.rotate_secret_grace_seconds {
+        Some(seconds) if !(0..=7 * 24 * 60 * 60).contains(&seconds) => {
+            return Err(ClientManagementError::invalid_request(
+                "rotateSecretGraceSeconds must be between 0 and 604800 seconds",
+            ));
+        }
+        other => other,
+    };
 
     Ok(ValidatedClientUpsert {
         id,
@@ -16132,6 +17172,8 @@ fn validate_client_upsert_request(
         visible_login_methods,
         confidential: request.confidential,
         secret_hash,
+        rotate_secret_grace_seconds,
+        clear_previous_secret: request.clear_previous_secret,
         disabled: request.disabled,
     })
 }
@@ -16407,9 +17449,32 @@ fn validate_redirect_uris(raw: &[String]) -> Result<Vec<String>, ClientManagemen
         let parsed = url::Url::parse(uri).map_err(|error| {
             ClientManagementError::invalid_request(format!("invalid redirect URI: {error}"))
         })?;
-        if parsed.scheme().is_empty() {
+        let scheme = parsed.scheme();
+        if scheme.is_empty() {
             return Err(ClientManagementError::invalid_request(
                 "redirect URI must be absolute",
+            ));
+        }
+        if matches!(
+            scheme,
+            "javascript" | "data" | "vbscript" | "file" | "blob" | "about"
+        ) {
+            return Err(ClientManagementError::invalid_request(
+                "redirect URI uses a disallowed scheme",
+            ));
+        }
+        if scheme == "http" {
+            if !matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+                return Err(ClientManagementError::invalid_request(
+                    "http redirect URIs are only allowed for loopback hosts",
+                ));
+            }
+        }
+        if matches!(scheme, "http" | "https")
+            && (!parsed.username().is_empty() || parsed.password().is_some())
+        {
+            return Err(ClientManagementError::invalid_request(
+                "redirect URI must not include credentials",
             ));
         }
         if parsed.fragment().is_some() {
@@ -17139,6 +18204,11 @@ fn client_response_from_row(row: ClientRow) -> Result<ClientResponse, String> {
             .secret_hash
             .as_deref()
             .is_some_and(|secret_hash| !secret_hash.trim().is_empty()),
+        has_previous_secret: row
+            .previous_secret_hash
+            .as_deref()
+            .is_some_and(|secret_hash| !secret_hash.trim().is_empty()),
+        previous_secret_expires_at: row.previous_secret_expires_at,
     })
 }
 
@@ -17276,8 +18346,34 @@ fn userinfo_response(user: &UserRow, scope: Option<&str>) -> UserInfoResponse {
     UserInfoResponse {
         sub: user.id.clone(),
         email: has_email.then(|| user.primary_email.clone()).flatten(),
+        email_verified: None,
         name: has_profile.then(|| user.display_name.clone()).flatten(),
         picture: has_profile.then(|| user.picture_url.clone()).flatten(),
+        roles: Vec::new(),
+    }
+}
+
+fn userinfo_response_with_claims(
+    user: &UserTokenClaimsRow,
+    scope: Option<&str>,
+) -> UserInfoResponse {
+    let has_email = scope_contains(scope, "email");
+    let has_profile = scope_contains(scope, "profile");
+    let email = has_email.then(|| user.primary_email.clone()).flatten();
+    let email_verified = has_email
+        .then(|| email.as_ref().map(|_| user.email_verified != 0))
+        .flatten();
+    let mut roles = vec!["user".to_owned()];
+    if user.admin_membership_active != 0 {
+        roles.push("admin".to_owned());
+    }
+    UserInfoResponse {
+        sub: user.id.clone(),
+        email,
+        email_verified,
+        name: has_profile.then(|| user.display_name.clone()).flatten(),
+        picture: has_profile.then(|| user.picture_url.clone()).flatten(),
+        roles,
     }
 }
 
@@ -17305,7 +18401,29 @@ fn sessions_response(sessions: &[SessionRow], current_session_id: &str) -> Sessi
                 client_id: session.client_id.clone(),
                 created_at: session.created_at,
                 expires_at: session.expires_at,
+                last_used_at: session.last_used_at,
+                user_agent: session.user_agent.clone(),
                 current: session.id == current_session_id,
+            })
+            .collect(),
+    }
+}
+
+fn passkeys_list_response(rows: &[PasskeyCredentialRow]) -> PasskeysListResponse {
+    PasskeysListResponse {
+        passkeys: rows
+            .iter()
+            .map(|row| PasskeyListItemResponse {
+                credential_id: row.credential_id.clone(),
+                label: row.label.clone(),
+                transports: serde_json::from_str::<Vec<String>>(&row.transports_json)
+                    .unwrap_or_default(),
+                backup_eligible: row.backup_eligible != 0,
+                backup_state: row.backup_state != 0,
+                sign_count: row.sign_count,
+                public_key_alg: row.public_key_alg,
+                created_at: row.created_at,
+                last_used_at: row.last_used_at,
             })
             .collect(),
     }
@@ -17347,6 +18465,84 @@ fn reject_oversized_content_length(request: &Request, limit: usize) -> Result<()
 }
 
 #[cfg(target_arch = "wasm32")]
+async fn read_bounded_request_bytes(
+    request: &mut Request,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt;
+    reject_oversized_content_length(request, limit)?;
+    let mut stream = request
+        .stream()
+        .map_err(|error| format!("could not read request body stream: {error}"))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("could not read request body chunk: {error}"))?;
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(format!("request body exceeds {limit} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn read_bounded_form_fields(
+    request: &mut Request,
+    limit: usize,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let content_type = request_header(request, "Content-Type")
+        .map_err(|error| format!("could not read Content-Type header: {error}"))?;
+    if content_type_is_form_urlencoded(content_type.as_deref()) {
+        let bytes = read_bounded_request_bytes(request, limit).await?;
+        let mut fields = std::collections::HashMap::new();
+        for (key, value) in url::form_urlencoded::parse(&bytes) {
+            fields.entry(key.into_owned()).or_insert_with(|| value.into_owned());
+        }
+        return Ok(fields);
+    }
+    if content_type_is_form(content_type.as_deref()) {
+        reject_oversized_content_length(request, limit)?;
+        let form = request
+            .form_data()
+            .await
+            .map_err(|error| format!("could not parse multipart form: {error}"))?;
+        let mut fields = std::collections::HashMap::new();
+        let mut total_bytes: usize = 0;
+        for name in [
+            "grant_type",
+            "client_id",
+            "client_secret",
+            "redirect_uri",
+            "code",
+            "code_verifier",
+            "refresh_token",
+            "scope",
+            "subject_token",
+            "identity_token",
+            "access_token",
+            "subject_token_type",
+            "provider",
+            "provider_client_id",
+            "apple_client_id",
+            "nonce",
+            "token",
+            "token_type_hint",
+            "_csrf",
+        ] {
+            if let Some(worker::FormEntry::Field(value)) = form.get(name) {
+                total_bytes = total_bytes.saturating_add(name.len() + value.len());
+                if total_bytes > limit {
+                    return Err(format!("request body exceeds {limit} bytes"));
+                }
+                fields.insert(name.to_owned(), value);
+            }
+        }
+        return Ok(fields);
+    }
+    Err("Content-Type must be application/x-www-form-urlencoded".to_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn passkey_json_from_request<T: serde::de::DeserializeOwned>(
     request: &mut Request,
 ) -> Result<T, String> {
@@ -17357,14 +18553,7 @@ async fn passkey_json_from_request<T: serde::de::DeserializeOwned>(
     if !content_type_is_json(content_type.as_deref()) {
         return Err("Content-Type must be application/json".to_owned());
     }
-    reject_oversized_content_length(request, PASSKEY_BODY_LIMIT)?;
-    let body = request
-        .bytes()
-        .await
-        .map_err(|error| format!("could not read passkey body: {error}"))?;
-    if body.len() > PASSKEY_BODY_LIMIT {
-        return Err("passkey JSON body is too large".to_owned());
-    }
+    let body = read_bounded_request_bytes(request, PASSKEY_BODY_LIMIT).await?;
     serde_json::from_slice::<T>(&body).map_err(|error| format!("invalid passkey JSON: {error}"))
 }
 
@@ -17379,14 +18568,7 @@ async fn wallet_json_from_request<T: serde::de::DeserializeOwned>(
     if !content_type_is_json(content_type.as_deref()) {
         return Err("Content-Type must be application/json".to_owned());
     }
-    reject_oversized_content_length(request, EVM_WALLET_BODY_LIMIT)?;
-    let body = request
-        .bytes()
-        .await
-        .map_err(|error| format!("could not read wallet body: {error}"))?;
-    if body.len() > EVM_WALLET_BODY_LIMIT {
-        return Err("wallet JSON body is too large".to_owned());
-    }
+    let body = read_bounded_request_bytes(request, EVM_WALLET_BODY_LIMIT).await?;
     serde_json::from_slice::<T>(&body).map_err(|error| format!("invalid wallet JSON: {error}"))
 }
 
@@ -17396,22 +18578,12 @@ async fn local_auth_body_from_request<T: serde::de::DeserializeOwned>(
 ) -> Result<T, String> {
     let content_type = request_header(request, "Content-Type")
         .map_err(|error| format!("could not read Content-Type header: {error}"))?;
-    reject_oversized_content_length(request, LOCAL_AUTH_BODY_LIMIT)?;
-    let body = request
-        .bytes()
-        .await
-        .map_err(|error| format!("could not read local auth body: {error}"))?;
+    let body = read_bounded_request_bytes(request, LOCAL_AUTH_BODY_LIMIT).await?;
     if content_type_is_json(content_type.as_deref()) {
-        if body.len() > LOCAL_AUTH_BODY_LIMIT {
-            return Err("local auth JSON body is too large".to_owned());
-        }
         return serde_json::from_slice::<T>(&body)
             .map_err(|error| format!("invalid local auth JSON: {error}"));
     }
     if content_type_is_form_urlencoded(content_type.as_deref()) {
-        if body.len() > LOCAL_AUTH_BODY_LIMIT {
-            return Err("local auth form body is too large".to_owned());
-        }
         return serde_urlencoded::from_bytes::<T>(&body)
             .map_err(|error| format!("invalid local auth form: {error}"));
     }
@@ -17581,6 +18753,31 @@ fn evm_address_from_verifying_key(key: &EvmVerifyingKey) -> String {
     format!("0x{}", bytes_to_hex(&digest[12..]))
 }
 
+const COMPROMISED_PASSPHRASE_BLOCKLIST: &[&str] = &[
+    "passwordpassword",
+    "password12345678",
+    "123456789012345",
+    "1234567890123456",
+    "12345678901234567890",
+    "qwertyuiopasdfg",
+    "qwertyuiopasdfgh",
+    "qwertyuiop12345",
+    "correcthorsebatterystaple",
+    "letmeinletmein1",
+    "iloveyouiloveyou",
+    "welcome12345678",
+    "adminadminadmin",
+    "changemechangeme",
+    "aaaaaaaaaaaaaaaa",
+    "000000000000000",
+    "111111111111111",
+    "trustno1trustno1",
+    "supersecretpassword",
+    "mysecretpassword",
+    "thisisapassword",
+    "passwordispassword",
+];
+
 fn validate_local_auth_password(value: &str) -> Result<(), String> {
     let chars = value.chars().count();
     if chars < PASSWORD_MIN_CHARS {
@@ -17592,6 +18789,33 @@ fn validate_local_auth_password(value: &str) -> Result<(), String> {
         return Err(format!(
             "password must be at most {PASSWORD_MAX_BYTES} bytes"
         ));
+    }
+    let mut iter = value.chars();
+    if let Some(first) = iter.next() {
+        if iter.all(|ch| ch == first) {
+            return Err("password must not repeat a single character".to_owned());
+        }
+    }
+    let normalized = value
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '_' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+    if COMPROMISED_PASSPHRASE_BLOCKLIST
+        .iter()
+        .any(|blocked| normalized == *blocked)
+    {
+        return Err("password is too common; choose a stronger passphrase".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_local_auth_password_for_email(value: &str, email: &str) -> Result<(), String> {
+    validate_local_auth_password(value)?;
+    let lower_password = value.to_ascii_lowercase();
+    let lower_email = email.trim().to_ascii_lowercase();
+    if !lower_email.is_empty() && lower_password.contains(&lower_email) {
+        return Err("password must not contain your email address".to_owned());
     }
     Ok(())
 }
@@ -18082,11 +19306,13 @@ async fn csrf_token_from_request(request: &mut Request) -> worker::Result<Option
     if !content_type_is_form(content_type.as_deref()) {
         return Ok(None);
     }
-    let form = request.form_data().await?;
-    Ok(match form.get("_csrf") {
-        Some(worker::FormEntry::Field(value)) if !value.trim().is_empty() => Some(value),
-        _ => None,
-    })
+    let Ok(fields) = read_bounded_form_fields(request, CSRF_FORM_BODY_LIMIT).await else {
+        return Ok(None);
+    };
+    Ok(fields
+        .get("_csrf")
+        .filter(|value| !value.trim().is_empty())
+        .cloned())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -18169,13 +19395,17 @@ async fn admin_bootstrap_allowed(
     } else {
         true
     };
-    let active_admin_exists = if membership_table_exists {
-        active_admin_membership_exists(db).await.map_err(|_| {
-            ClientManagementError::server_error("could not check active admin membership")
-        })?
-    } else {
-        false
-    };
+    let configured_env_admin = binding_value_from_env(env, "ADMIN_USER_IDS")
+        .is_some_and(|v| !v.trim().is_empty())
+        || binding_value_from_env(env, "ADMIN_EMAILS").is_some_and(|v| !v.trim().is_empty());
+    let active_admin_exists = configured_env_admin
+        || if membership_table_exists {
+            active_admin_membership_exists(db).await.map_err(|_| {
+                ClientManagementError::server_error("could not check active admin membership")
+            })?
+        } else {
+            false
+        };
     let emergency_enabled = binding_value_from_env(env, ADMIN_BOOTSTRAP_EMERGENCY_ENV)
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("true") || value.trim() == "1");
     if active_admin_exists && !emergency_enabled {
@@ -18830,12 +20060,30 @@ async fn issue_local_auth_session(
     mode: &str,
     now: i32,
 ) -> worker::Result<LocalAuthSessionIssue> {
+    let session_id = format!("sess_{}", random_token()?);
+    issue_local_auth_session_with_id(
+        request, db, client_id, user_id, session_id, return_to, event_type, mode, now,
+    )
+    .await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn issue_local_auth_session_with_id(
+    request: &Request,
+    db: &worker::d1::D1Database,
+    client_id: &str,
+    user_id: &str,
+    session_id: String,
+    return_to: &str,
+    event_type: &str,
+    mode: &str,
+    now: i32,
+) -> worker::Result<LocalAuthSessionIssue> {
     // Recheck live policy at issuance, including after a client was disabled or
     // moved to another account namespace while an authenticator was in flight.
     let user = local_auth_session_user(db, client_id, user_id)
         .await?
         .map_err(worker_error)?;
-    let session_id = format!("sess_{}", random_token()?);
     let audit_context = audit_request_context(request).unwrap_or_default();
     put_session(
         db,
@@ -19146,6 +20394,8 @@ async fn send_magic_link_webhook_email(
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
+        .with_redirect(RequestRedirect::Error)
+        .with_cache(CacheMode::NoStore)
         .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body)));
     let outbound = Request::new_with_init(&endpoint, &init)
         .map_err(|error| format!("email_webhook_failed request: {error}"))?;
@@ -19687,7 +20937,7 @@ fn validate_passkey_sign_count(
     incoming: i64,
     backup_eligible: bool,
 ) -> Result<(), String> {
-    if !backup_eligible && stored > 0 && incoming > 0 && incoming <= stored {
+    if !backup_eligible && (stored > 0 || incoming > 0) && incoming <= stored {
         return Err("passkey sign counter did not increase".to_owned());
     }
     Ok(())
@@ -20225,6 +21475,7 @@ fn cors_path(path: &str) -> bool {
             | "/profile"
             | "/identities/link"
             | "/identities"
+            | "/passkeys"
             | "/passkeys/register/options"
             | "/passkeys/register/verify"
             | "/passkeys/register/finish"
@@ -20233,6 +21484,7 @@ fn cors_path(path: &str) -> bool {
             | "/passkeys/authenticate/finish"
             | "/password/register"
             | "/password/login"
+            | "/password/change"
             | "/wallet/challenge"
             | "/wallet/verify"
             | "/magic-links"
@@ -20247,19 +21499,20 @@ fn cors_path(path: &str) -> bool {
 fn cors_method_allowed(path: &str, method: &str) -> bool {
     match path {
         "/oauth/token" | "/oauth/revoke" | "/oauth/introspect" | "/tokens" => method == "POST",
-        "/client-branding" | "/userinfo" | "/session" | "/validate" => method == "GET",
+        "/client-branding" | "/session" | "/validate" => method == "GET",
+        "/userinfo" => method == "GET" || method == "POST",
         "/account" => method == "DELETE",
         "/profile" => method == "GET" || method == "PATCH",
         "/identities/link" => method == "POST",
         "/identities" => method == "GET" || method == "DELETE",
+        "/passkeys" => method == "GET" || method == "PATCH" || method == "DELETE",
         "/passkeys/register/options"
         | "/passkeys/register/verify"
         | "/passkeys/register/finish"
         | "/passkeys/authenticate/options"
         | "/passkeys/authenticate/verify"
         | "/passkeys/authenticate/finish" => method == "POST",
-        "/password/register" => method == "POST",
-        "/password/login" => method == "POST",
+        "/password/register" | "/password/login" | "/password/change" => method == "POST",
         "/wallet/challenge" | "/wallet/verify" => method == "POST",
         "/magic-links" => method == "POST",
         "/magic-link/confirm" => method == "GET",
@@ -20287,6 +21540,31 @@ fn session_row_is_active(session: &SessionRow, now: i32) -> bool {
             session.expires_at,
             &session.auth_context,
         ) > now
+}
+
+fn session_is_recent_for_step_up(session_created_at: i32, now: i32, max_age_seconds: i32) -> bool {
+    let max_age = max_age_seconds.clamp(STEP_UP_MAX_AGE_SECONDS_MIN, STEP_UP_MAX_AGE_SECONDS_MAX);
+    now.saturating_sub(session_created_at) <= max_age
+}
+
+#[cfg(target_arch = "wasm32")]
+fn step_up_max_age_seconds(env: &Env) -> i32 {
+    binding_value_from_env(env, "STEP_UP_MAX_AGE_SECONDS")
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .map(|value| value.clamp(STEP_UP_MAX_AGE_SECONDS_MIN, STEP_UP_MAX_AGE_SECONDS_MAX))
+        .unwrap_or(STEP_UP_MAX_AGE_SECONDS_DEFAULT)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn reauth_required_json(max_age: i32) -> worker::Result<Response> {
+    json_status(
+        &serde_json::json!({
+            "error": "reauth_required",
+            "errorDescription": format!("recent authentication within {max_age} seconds is required for this action"),
+            "maxAge": max_age,
+        }),
+        403,
+    )
 }
 
 fn authorization_request_may_reuse_session(
@@ -20329,14 +21607,39 @@ fn clear_transaction_cookie(name: &str) -> String {
     format!("{name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None")
 }
 
+fn local_auth_return_to_url(url: &url::Url, request: &AuthorizationRequest) -> String {
+    if request.prompt != AuthorizationPrompt::Login {
+        return url.to_string();
+    }
+    let mut cleaned = url.clone();
+    let pairs = url
+        .query_pairs()
+        .filter(|(key, _)| key != "prompt" && key != "max_age")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect::<Vec<_>>();
+    let fresh_max_age = request
+        .max_age
+        .map(|existing| existing.min(60))
+        .unwrap_or(60);
+    cleaned.set_query(None);
+    {
+        let mut qp = cleaned.query_pairs_mut();
+        for (key, value) in pairs {
+            qp.append_pair(&key, &value);
+        }
+        qp.append_pair("max_age", &fresh_max_age.to_string());
+    }
+    cleaned.to_string()
+}
+
 fn magic_link_poll_binding_cookie(value: &str) -> String {
     format!(
-        "{MAGIC_LINK_POLL_COOKIE}={value}; Path=/; Max-Age={MAGIC_LINK_TTL_SECONDS}; HttpOnly; Secure; SameSite=None"
+        "{MAGIC_LINK_POLL_COOKIE}={value}; Path=/; Max-Age={MAGIC_LINK_TTL_SECONDS}; HttpOnly; Secure; SameSite=Strict"
     )
 }
 
 fn clear_magic_link_poll_binding_cookie() -> String {
-    format!("{MAGIC_LINK_POLL_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None")
+    format!("{MAGIC_LINK_POLL_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict")
 }
 
 fn cookie_domain_attribute(domain: Option<&str>) -> String {
@@ -20351,10 +21654,26 @@ fn valid_cookie_domain(domain: &str) -> Option<&str> {
     if domain.is_empty() {
         return None;
     }
+    let trimmed = domain.trim_start_matches('.');
+    if trimmed.is_empty() || !trimmed.contains('.') || trimmed.ends_with('.') {
+        return None;
+    }
     if domain
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
     {
+        Some(domain)
+    } else {
+        None
+    }
+}
+
+fn valid_cookie_domain_for_base_url<'a>(domain: &'a str, public_base_url: &str) -> Option<&'a str> {
+    let domain = valid_cookie_domain(domain)?;
+    let base = url::Url::parse(public_base_url).ok()?;
+    let host = base.host_str()?.to_ascii_lowercase();
+    let suffix = domain.trim_start_matches('.').to_ascii_lowercase();
+    if host == suffix || host.ends_with(&format!(".{suffix}")) {
         Some(domain)
     } else {
         None
@@ -20747,7 +22066,7 @@ fn discovery_response(config: &ZerothServerConfig) -> DiscoveryResponse {
         jwks_uri: issuer.jwks_uri,
         response_types_supported: vec!["code"],
         response_modes_supported: vec!["query"],
-        prompt_values_supported: vec!["none", "login", "consent", "select_account"],
+        prompt_values_supported: vec!["none", "login"],
         grant_types_supported: vec![
             "authorization_code",
             "refresh_token",
@@ -20763,6 +22082,7 @@ fn discovery_response(config: &ZerothServerConfig) -> DiscoveryResponse {
             "client_secret_basic",
         ],
         revocation_endpoint_auth_methods_supported: vec![
+            "private_key_jwt",
             "none",
             "client_secret_post",
             "client_secret_basic",
@@ -20795,11 +22115,15 @@ fn discovery_response(config: &ZerothServerConfig) -> DiscoveryResponse {
 
 fn registered_client_from_row(row: ClientRow) -> Result<Option<RegisteredClient>, String> {
     let secret_hash = row.secret_hash.clone();
+    let previous_secret_hash = row.previous_secret_hash.clone();
+    let previous_secret_expires_at = row.previous_secret_expires_at;
     let account_scope = client_account_scope_from_row(&row)?;
     let visible_login_methods = client_visible_login_methods_from_row(&row)?;
     Ok(client_from_row(row)?.map(|client| RegisteredClient {
         client,
         secret_hash,
+        previous_secret_hash,
+        previous_secret_expires_at,
         account_scope,
         visible_login_methods,
     }))
@@ -20865,13 +22189,15 @@ fn validate_stored_visible_login_methods(methods: &[String]) -> Result<Vec<Strin
 
 #[cfg(target_arch = "wasm32")]
 fn server_config(env: &Env, request_url: &url::Url) -> ZerothServerConfig {
+    let public_base_url = env_string(env, "PUBLIC_BASE_URL")
+        .unwrap_or_else(|| request_url.origin().ascii_serialization());
+    let cookie_domain = env_string(env, "SESSION_COOKIE_DOMAIN")
+        .and_then(|value| valid_cookie_domain_for_base_url(&value, &public_base_url).map(str::to_owned));
     ZerothServerConfig {
-        public_base_url: env_string(env, "PUBLIC_BASE_URL")
-            .unwrap_or_else(|| request_url.origin().ascii_serialization()),
+        public_base_url,
         cookie_name: env_string(env, "SESSION_COOKIE_NAME")
             .unwrap_or_else(|| ZerothServerConfig::default().cookie_name),
-        cookie_domain: env_string(env, "SESSION_COOKIE_DOMAIN")
-            .and_then(|value| valid_cookie_domain(&value).map(str::to_owned)),
+        cookie_domain,
         transaction_cookie_name: env_string(env, "TX_COOKIE_NAME")
             .unwrap_or_else(|| ZerothServerConfig::default().transaction_cookie_name),
     }
@@ -21278,7 +22604,7 @@ async fn authorize_admin_request(
     now: i32,
 ) -> Result<AdminAuthorization, ClientManagementError> {
     if validate_admin_bearer_request(request, env).is_ok() {
-        if !admin_bootstrap_allowed(request, env, db, now, "admin_read", true).await? {
+        if !admin_bootstrap_allowed(request, env, db, now, "admin_read", false).await? {
             return Err(ClientManagementError::unauthorized(
                 "admin bootstrap token is not allowed",
             ));
@@ -21415,6 +22741,10 @@ async fn authorize_admin_write_request(
     if let Err(error) = browser_session_validation {
         return Err(ClientManagementError::forbidden(error));
     }
+    let step_up_max_age = step_up_max_age_seconds(env);
+    if !session_is_recent_for_step_up(current.session.created_at, now, step_up_max_age) {
+        return Err(ClientManagementError::reauth_required(step_up_max_age));
+    }
 
     Ok(AdminAuthorization::Session {
         user_id: current.user.id,
@@ -21501,6 +22831,10 @@ async fn maybe_authorize_admin_write_request(
     })?;
     if let Err(error) = browser_session_validation {
         return Err(ClientManagementError::forbidden(error));
+    }
+    let step_up_max_age = step_up_max_age_seconds(env);
+    if !session_is_recent_for_step_up(current.session.created_at, now, step_up_max_age) {
+        return Err(ClientManagementError::reauth_required(step_up_max_age));
     }
 
     Ok(Some(AdminAuthorization::Session {
@@ -22007,7 +23341,9 @@ async fn fetch_provider_jwks(endpoint: &str) -> Result<ProviderJwksResponse, Pro
         .map_err(ProviderProfileError::worker)?;
 
     let mut init = RequestInit::new();
-    init.with_method(Method::Get).with_headers(headers);
+    init.with_method(Method::Get)
+        .with_headers(headers)
+        .with_redirect(RequestRedirect::Error);
     let outbound = Request::new_with_init(endpoint, &init).map_err(ProviderProfileError::worker)?;
     let mut response = Fetch::Request(outbound)
         .send()
@@ -22418,11 +23754,36 @@ fn validate_provider_id_token_claims(
             "id_token audience did not include provider client_id",
         ));
     }
+    if claims.aud.is_many() && claims.azp.as_deref() != Some(validation.client_id) {
+        return Err(ProviderProfileError::invalid_response(
+            "multi-audience id_token azp did not match provider client_id",
+        ));
+    }
 
-    if claims.exp <= i64::from(validation.now) {
+    let now = i64::from(validation.now);
+    if claims.exp <= now {
         return Err(ProviderProfileError::invalid_response(
             "id_token has expired",
         ));
+    }
+    if let Some(nbf) = claims.nbf {
+        if nbf > now.saturating_add(PROVIDER_CLOCK_SKEW_SECONDS) {
+            return Err(ProviderProfileError::invalid_response(
+                "id_token is not valid yet",
+            ));
+        }
+    }
+    if let Some(iat) = claims.iat {
+        if iat > now.saturating_add(PROVIDER_CLOCK_SKEW_SECONDS) {
+            return Err(ProviderProfileError::invalid_response(
+                "id_token issued-at is in the future",
+            ));
+        }
+        if claims.exp <= iat {
+            return Err(ProviderProfileError::invalid_response(
+                "id_token expiry must be after issued-at",
+            ));
+        }
     }
 
     if let Some(expected_nonce) = validation.nonce {
@@ -22479,6 +23840,10 @@ impl AudienceClaim {
             Self::Many(values) => values.iter().any(|value| value == audience),
         }
     }
+
+    fn is_many(&self) -> bool {
+        matches!(self, Self::Many(values) if values.len() > 1)
+    }
 }
 
 fn boolish_claim(value: Option<&serde_json::Value>) -> Option<bool> {
@@ -22525,7 +23890,9 @@ async fn fetch_spotify_profile(
         .map_err(ProviderProfileError::worker)?;
 
     let mut init = RequestInit::new();
-    init.with_method(Method::Get).with_headers(headers);
+    init.with_method(Method::Get)
+        .with_headers(headers)
+        .with_redirect(RequestRedirect::Error);
     let outbound = Request::new_with_init(endpoint, &init).map_err(ProviderProfileError::worker)?;
     let mut response = Fetch::Request(outbound)
         .send()
@@ -22627,6 +23994,8 @@ async fn exchange_provider_code(
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
+        .with_redirect(RequestRedirect::Error)
+        .with_cache(CacheMode::NoStore)
         .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body)));
 
     let outbound = Request::new_with_init(&request.endpoint, &init)
@@ -22843,6 +24212,16 @@ impl ClientManagementError {
         Self {
             code: "forbidden".to_owned(),
             description: description.into(),
+            status: 403,
+        }
+    }
+
+    fn reauth_required(max_age: i32) -> Self {
+        Self {
+            code: "reauth_required".to_owned(),
+            description: format!(
+                "recent authentication within {max_age} seconds is required for this action"
+            ),
             status: 403,
         }
     }
@@ -23937,9 +25316,13 @@ mod tests {
         assert!(HTML_CONTENT_SECURITY_POLICY.contains("default-src 'none'"));
         assert!(HTML_CONTENT_SECURITY_POLICY.contains("frame-ancestors 'none'"));
         assert!(HTML_CONTENT_SECURITY_POLICY.contains("form-action 'self'"));
+        assert!(HTML_CONTENT_SECURITY_POLICY.contains("script-src 'self';"));
+        assert!(!HTML_CONTENT_SECURITY_POLICY.contains("script-src 'self' 'unsafe-inline'"));
         assert!(PERMISSIONS_POLICY.contains("publickey-credentials-create=(self)"));
         assert!(PERMISSIONS_POLICY.contains("publickey-credentials-get=(self)"));
         assert!(PERMISSIONS_POLICY.contains("camera=()"));
+        assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_unix_utc(1_780_000_200), "2026-05-28 20:30:00 UTC");
     }
 
     #[test]
@@ -24334,6 +25717,8 @@ mod tests {
             id: "ios".to_owned(),
             name: "Wavey iOS".to_owned(),
             secret_hash: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
             redirect_uris_json: r#"["wavey://auth/callback"]"#.to_owned(),
             allowed_origins_json: "[]".to_owned(),
             allowed_email_domains_json: "[]".to_owned(),
@@ -24486,6 +25871,8 @@ mod tests {
             id: "web".to_owned(),
             name: "Wavey Web".to_owned(),
             secret_hash: Some(format!("sha256:{}", hash_secret("web-secret"))),
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
             redirect_uris_json: r#"["https://app.example.com/callback"]"#.to_owned(),
             allowed_origins_json: "[]".to_owned(),
             allowed_email_domains_json: "[]".to_owned(),
@@ -24875,6 +26262,8 @@ mod tests {
             id: "web".to_owned(),
             name: "Wavey Web".to_owned(),
             secret_hash: Some(format!("sha256:{}", hash_secret("web-secret"))),
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
             redirect_uris_json: r#"["https://app.example.com/callback"]"#.to_owned(),
             allowed_origins_json: r#"["https://app.example.com"]"#.to_owned(),
             allowed_email_domains_json: r#"["example.com"]"#.to_owned(),
@@ -25058,6 +26447,8 @@ mod tests {
             id: "web".to_owned(),
             name: "Wavey Web".to_owned(),
             secret_hash: Some(format!("sha256:{}", hash_secret("web-secret"))),
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
             redirect_uris_json: r#"["https://app.example.com/callback"]"#.to_owned(),
             allowed_origins_json: r#"["https://app.example.com"]"#.to_owned(),
             allowed_email_domains_json: r#"["example.com"]"#.to_owned(),
@@ -25858,7 +27249,9 @@ mod tests {
             nonce: Some("nonce-123".to_owned()),
             prompt: AuthorizationPrompt::Default,
             max_age: None,
-            code_challenge: Some("challenge-123".to_owned()),
+            code_challenge: Some(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_".to_owned(),
+            ),
             code_challenge_method: Some(PkceChallengeMethod::S256),
         };
 
@@ -27143,6 +28536,7 @@ mod tests {
                 ip_hash: None,
                 created_at: auth_time,
                 expires_at: auth_time + SESSION_TTL_SECONDS,
+                last_used_at: None,
                 revoked_at: None,
                 auth_context: context,
             };
@@ -27691,7 +29085,7 @@ mod tests {
         ));
 
         request.prompt = AuthorizationPrompt::Consent;
-        assert!(authorization_request_may_reuse_session(
+        assert!(!authorization_request_may_reuse_session(
             &request,
             &session,
             1_780_000_100
@@ -28087,6 +29481,7 @@ mod tests {
             user: valid_user_row(),
             client_id: Some("third-party-client".to_owned()),
             session_id: Some("sess_123".to_owned()),
+            session_created_at: None,
             scope: Some("openid email profile".to_owned()),
             access_token: true,
         };
@@ -29146,6 +30541,8 @@ mod tests {
                 confidential: false,
             },
             secret_hash: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
             account_scope: client_account_scope_from_values(
                 "ios",
                 AccountSharingMode::Global,
@@ -29167,6 +30564,8 @@ mod tests {
                 confidential: true,
             },
             secret_hash: Some(format!("sha256:{}", hash_secret(secret))),
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
             account_scope: client_account_scope_from_values(
                 "web",
                 AccountSharingMode::Global,
@@ -29219,6 +30618,7 @@ mod tests {
             client_id: Some("ios".to_owned()),
             created_at: 1_780_000_000,
             expires_at: 1_780_086_400,
+            last_used_at: None,
             revoked_at: None,
             user_agent: Some("Zeroth Test".to_owned()),
             ip_hash: Some(hash_secret("127.0.0.1")),
@@ -29461,5 +30861,245 @@ mod tests {
 
     fn cached_provider_kid(jwks: Option<ProviderJwksResponse>) -> Option<String> {
         jwks.and_then(|jwks| jwks.keys.into_iter().next()?.kid)
+    }
+
+    #[test]
+    fn access_token_introspection_rejects_cross_client_tokens() {
+        let claims = JwtClaims {
+            iss: "https://id.example.com".to_owned(),
+            sub: "usr_123".to_owned(),
+            aud: "client-a".to_owned(),
+            exp: 1_780_003_600,
+            iat: 1_780_000_000,
+            auth_time: None,
+            sid: Some("sess_1".to_owned()),
+            nonce: None,
+            scope: Some("openid profile".to_owned()),
+            client_id: Some("client-a".to_owned()),
+            token_use: "access".to_owned(),
+            email: None,
+            email_verified: None,
+            name: None,
+            picture: None,
+            roles: vec!["user".to_owned()],
+        };
+        assert!(access_token_claims_match_introspecting_client(&claims, "client-a"));
+        assert!(!access_token_claims_match_introspecting_client(&claims, "client-b"));
+    }
+
+    #[test]
+    fn step_up_session_freshness_enforces_bounded_window() {
+        assert!(session_is_recent_for_step_up(1_780_000_000, 1_780_000_300, 600));
+        assert!(!session_is_recent_for_step_up(1_780_000_000, 1_780_000_601, 600));
+        // Clamped to minimum 60s and maximum 3600s.
+        assert!(session_is_recent_for_step_up(1_780_000_000, 1_780_000_050, 1));
+        assert!(!session_is_recent_for_step_up(1_780_000_000, 1_780_003_601, 999_999));
+    }
+
+    #[test]
+    fn passkey_sign_count_rejects_zero_reset_on_hardware_authenticator() {
+        assert!(validate_passkey_sign_count(4, 0, false).is_err());
+        assert!(validate_passkey_sign_count(0, 0, false).is_ok());
+        assert!(validate_passkey_sign_count(0, 1, false).is_ok());
+        assert!(validate_passkey_sign_count(4, 0, true).is_ok());
+    }
+
+    #[test]
+    fn redirect_uri_validation_blocks_dangerous_and_non_loopback_http_schemes() {
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "http://example.com/callback",
+            "https://user:pass@app.example.com/callback",
+        ] {
+            assert!(
+                validate_redirect_uris(&[bad.to_owned()]).is_err(),
+                "expected {bad} to be rejected"
+            );
+        }
+        for ok in [
+            "https://app.example.com/callback",
+            "http://localhost:3000/callback",
+            "http://127.0.0.1:8080/callback",
+            "http://[::1]:8080/callback",
+            "wavey://auth/callback",
+        ] {
+            assert!(
+                validate_redirect_uris(&[ok.to_owned()]).is_ok(),
+                "expected {ok} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn password_validation_rejects_common_repetitive_and_email_passphrases() {
+        assert!(validate_local_auth_password("correct-horse-battery-staple").is_err());
+        assert!(validate_local_auth_password("aaaaaaaaaaaaaaaa").is_err());
+        assert!(validate_local_auth_password_for_email(
+            "prefix-alice@example.com-suffix",
+            "alice@example.com"
+        )
+        .is_err());
+        assert!(validate_local_auth_password_for_email(
+            "cobalt-harbor-7392-lantern",
+            "alice@example.com"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn webhook_url_validation_rejects_private_loopback_and_credentials() {
+        for bad in [
+            "https://127.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/hook",
+            "https://localhost/hook",
+            "https://user:pass@hooks.example.com/send",
+            "http://hooks.example.com/send",
+        ] {
+            assert!(!magic_link_webhook_url_valid(bad), "expected {bad} rejected");
+        }
+        assert!(magic_link_webhook_url_valid("https://hooks.example.com/send"));
+    }
+
+    #[test]
+    fn cookie_domain_must_be_suffix_of_public_base_url() {
+        assert_eq!(
+            valid_cookie_domain_for_base_url(".wavey.ai", "https://id.wavey.ai"),
+            Some(".wavey.ai")
+        );
+        assert_eq!(
+            valid_cookie_domain_for_base_url(".evil.com", "https://id.wavey.ai"),
+            None
+        );
+        assert_eq!(
+            valid_cookie_domain_for_base_url(".com", "https://id.example.com"),
+            None
+        );
+        assert!(magic_link_poll_binding_cookie("tok").contains("SameSite=Strict"));
+    }
+
+    #[test]
+    fn local_auth_return_to_breaks_prompt_login_loop() {
+        let url = url::Url::parse(
+            "https://id.example.com/authorize?response_type=code&client_id=web&redirect_uri=https://app.example.com/cb&scope=openid&prompt=login",
+        )
+        .unwrap();
+        let req = zeroth_oidc::parse_authorization_request(&url).unwrap();
+        let return_to = local_auth_return_to_url(&url, &req);
+        let parsed = url::Url::parse(&return_to).unwrap();
+        assert!(parsed.query_pairs().all(|(k, _)| k != "prompt"));
+        assert_eq!(
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "max_age")
+                .map(|(_, v)| v.into_owned())
+                .as_deref(),
+            Some("60")
+        );
+    }
+
+    #[test]
+    fn confidential_client_secret_rotation_accepts_previous_secret_during_grace_window() {
+        let mut client = registered_confidential_client("new-secret-value-1234");
+        client.previous_secret_hash = Some(format!("sha256:{}", hash_secret("old-secret-value-1234")));
+        client.previous_secret_expires_at = Some(1_780_001_000);
+
+        assert!(validate_token_client_auth_at(
+            &client,
+            "web",
+            &ClientAuth::SecretPost("new-secret-value-1234".to_owned()),
+            1_780_000_500
+        )
+        .is_ok());
+        assert!(validate_token_client_auth_at(
+            &client,
+            "web",
+            &ClientAuth::SecretPost("old-secret-value-1234".to_owned()),
+            1_780_000_500
+        )
+        .is_ok());
+        assert!(validate_token_client_auth_at(
+            &client,
+            "web",
+            &ClientAuth::SecretPost("old-secret-value-1234".to_owned()),
+            1_780_001_000
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refresh_token_scope_narrowing_allows_subset_and_rejects_escalation() {
+        assert_eq!(
+            narrow_refresh_token_scope("openid profile email offline_access", None).unwrap(),
+            "openid profile email offline_access"
+        );
+        assert_eq!(
+            narrow_refresh_token_scope("openid profile email offline_access", Some("openid email"))
+                .unwrap(),
+            "openid email"
+        );
+        let err = narrow_refresh_token_scope("openid email", Some("openid profile")).unwrap_err();
+        assert_eq!(err.code, "invalid_scope");
+    }
+
+    #[test]
+    fn non_enterprise_provider_id_token_validates_azp_nbf_and_iat() {
+        let base_claims = ProviderIdTokenClaims {
+            iss: "https://accounts.google.com".to_owned(),
+            sub: "sub-1".to_owned(),
+            aud: AudienceClaim::Many(vec!["client-a".to_owned(), "client-b".to_owned()]),
+            exp: 1_780_003_600,
+            iat: Some(1_780_000_000),
+            nonce: Some("nonce-1".to_owned()),
+            email: None,
+            email_verified: None,
+            name: None,
+            picture: None,
+            tid: None,
+            oid: None,
+            hd: None,
+            azp: Some("client-b".to_owned()),
+            nbf: None,
+        };
+        let validation = ProviderIdTokenValidation {
+            provider_id: well_known::GOOGLE,
+            client_id: "client-a",
+            nonce: Some("nonce-1"),
+            now: 1_780_000_100,
+            enterprise_policy: None,
+        };
+        assert!(validate_provider_id_token_claims(&base_claims, validation.clone()).is_err());
+
+        let mut valid = base_claims;
+        valid.azp = Some("client-a".to_owned());
+        assert!(validate_provider_id_token_claims(&valid, validation.clone()).is_ok());
+
+        let mut future_nbf = valid.clone();
+        future_nbf.nbf = Some(1_780_000_500);
+        assert!(validate_provider_id_token_claims(&future_nbf, validation.clone()).is_err());
+
+        let mut future_iat = valid;
+        future_iat.iat = Some(1_780_000_500);
+        assert!(validate_provider_id_token_claims(&future_iat, validation).is_err());
+    }
+
+    #[test]
+    fn userinfo_with_claims_includes_email_verified_and_roles() {
+        let user = UserTokenClaimsRow {
+            id: "usr_123".to_owned(),
+            primary_email: Some("alice@example.com".to_owned()),
+            display_name: Some("Alice".to_owned()),
+            picture_url: None,
+            disabled_at: None,
+            email_verified: 1,
+            admin_membership_active: 1,
+        };
+        let resp = userinfo_response_with_claims(&user, Some("openid email profile"));
+        assert_eq!(resp.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(resp.email_verified, Some(true));
+        assert_eq!(resp.roles, vec!["user".to_owned(), "admin".to_owned()]);
     }
 }

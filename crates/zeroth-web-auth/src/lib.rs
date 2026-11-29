@@ -80,6 +80,7 @@ pub enum AuthError {
     InvalidToken,
     InvalidSignature,
     InvalidJson,
+    Expired,
 }
 
 impl fmt::Display for AuthError {
@@ -88,6 +89,7 @@ impl fmt::Display for AuthError {
             AuthError::InvalidToken => "invalid token",
             AuthError::InvalidSignature => "invalid signature",
             AuthError::InvalidJson => "invalid json",
+            AuthError::Expired => "token expired",
         })
     }
 }
@@ -176,6 +178,10 @@ pub fn seal_auth_state(state: &AuthState, secret: &[u8]) -> Result<String, AuthE
 }
 
 pub fn unseal_auth_state(value: &str, secret: &[u8]) -> Result<AuthState, AuthError> {
+    unseal_auth_state_at(value, secret, now_seconds())
+}
+
+pub fn unseal_auth_state_at(value: &str, secret: &[u8], now: i64) -> Result<AuthState, AuthError> {
     let (body, signature) = value.rsplit_once('.').ok_or(AuthError::InvalidToken)?;
     let signature = URL_SAFE_NO_PAD
         .decode(signature)
@@ -187,7 +193,11 @@ pub fn unseal_auth_state(value: &str, secret: &[u8]) -> Result<AuthState, AuthEr
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(body)
         .map_err(|_| AuthError::InvalidToken)?;
-    serde_json::from_slice(&decoded).map_err(|_| AuthError::InvalidJson)
+    let state: AuthState = serde_json::from_slice(&decoded).map_err(|_| AuthError::InvalidJson)?;
+    if state.expires_at <= now {
+        return Err(AuthError::Expired);
+    }
+    Ok(state)
 }
 
 pub fn serialize_cookie(spec: CookieSpec) -> String {
@@ -345,7 +355,14 @@ mod tests {
             token,
             "eyJzdGF0ZSI6ImFiYzEyMyIsInJldHVyblRvIjoiL3BsYXk_eD0xIiwiZXhwaXJlc0F0IjoxNzAwMDAwMDAwfQ.e-wrRRHp12VFARhR_GIG0rq5qXuFn6L9kJQBnsNuM5U"
         );
-        assert_eq!(unseal_auth_state(&token, secret()).unwrap(), payload);
+        assert_eq!(
+            unseal_auth_state_at(&token, secret(), 1_699_999_999).unwrap(),
+            payload
+        );
+        assert_eq!(
+            unseal_auth_state_at(&token, secret(), 1_700_000_000),
+            Err(AuthError::Expired)
+        );
     }
 
     #[test]

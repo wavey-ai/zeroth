@@ -8,6 +8,7 @@
   const localAuthEndpoint = "/local-auth/status";
   const eventsEndpoint = "/events";
   const dbStatusEndpoint = "/__zeroth/db/status";
+  const dbEnsureEndpoint = "/__zeroth/db/ensure";
   const passkeyRegisterOptionsEndpoint = "/passkeys/register/options";
   const passkeyRegisterVerifyEndpoint = "/passkeys/register/verify";
   const passkeyAuthenticateOptionsEndpoint = "/passkeys/authenticate/options";
@@ -61,11 +62,101 @@
   let editingServiceClient = null;
   let serviceRequestId = 0;
   let serviceBusy = false;
+  let inMemoryAdminToken = "";
 
   function setMessage(value, error = false) {
     if (!message) return;
     message.textContent = value;
-    message.setAttribute("aria-invalid", error ? "true" : "false");
+    message.setAttribute("role", error ? "alert" : "status");
+    message.setAttribute("aria-live", error ? "assertive" : "polite");
+    if (error) {
+      message.dataset.tone = "error";
+    } else {
+      delete message.dataset.tone;
+    }
+  }
+
+  function setMetric(id, value) {
+    const el = $(id);
+    if (el) el.textContent = String(value);
+  }
+
+  function setButtonBusy(button, busy, busyLabel) {
+    if (!(button instanceof HTMLButtonElement)) return;
+    if (busy) {
+      if (!button.dataset.zerothLabel) button.dataset.zerothLabel = button.textContent || "";
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+      if (busyLabel) button.textContent = busyLabel;
+    } else {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+      if (button.dataset.zerothLabel) {
+        button.textContent = button.dataset.zerothLabel;
+        delete button.dataset.zerothLabel;
+      }
+    }
+  }
+
+  function openConfirmDialog({ title = "Confirm action", message: text, confirmLabel = "Confirm", danger = false, inputLabel = null, defaultValue = "" }) {
+    const dialog = $("zeroth-confirm-dialog");
+    const formEl = $("zeroth-confirm-dialog-form");
+    const titleEl = $("zeroth-confirm-dialog-title");
+    const msgEl = $("zeroth-confirm-dialog-message");
+    const inputWrap = $("zeroth-confirm-dialog-input-wrap");
+    const inputLabelEl = $("zeroth-confirm-dialog-input-label");
+    const inputEl = $("zeroth-confirm-dialog-input");
+    const okBtn = $("zeroth-confirm-dialog-ok");
+    const cancelBtn = $("zeroth-confirm-dialog-cancel");
+    if (!(dialog instanceof HTMLDialogElement) || !formEl) {
+      return Promise.resolve(inputLabel ? null : false);
+    }
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    titleEl.textContent = title;
+    msgEl.textContent = text;
+    okBtn.textContent = confirmLabel;
+    okBtn.className = danger ? "zeroth-action zeroth-danger" : "zeroth-action zeroth-primary";
+    if (inputLabel) {
+      inputWrap.hidden = false;
+      inputLabelEl.textContent = inputLabel;
+      inputEl.value = defaultValue;
+      inputEl.required = true;
+    } else {
+      inputWrap.hidden = true;
+      inputEl.value = "";
+      inputEl.required = false;
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        formEl.removeEventListener("submit", onSubmit);
+        cancelBtn.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.removeEventListener("close", onClose);
+        if (dialog.open) dialog.close();
+        if (previousFocus && previousFocus.isConnected) previousFocus.focus();
+        resolve(result);
+      };
+      const onSubmit = (event) => {
+        event.preventDefault();
+        finish(inputLabel ? inputEl.value : true);
+      };
+      const onCancel = () => finish(inputLabel ? null : false);
+      const onClose = () => finish(inputLabel ? null : false);
+      formEl.addEventListener("submit", onSubmit);
+      cancelBtn.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onCancel);
+      dialog.addEventListener("close", onClose);
+      dialog.showModal();
+      if (inputLabel) {
+        inputEl.focus();
+        inputEl.select();
+      } else {
+        okBtn.focus();
+      }
+    });
   }
 
   function setPasskeyStatus(value, error = false) {
@@ -75,7 +166,7 @@
   }
 
   function token() {
-    return tokenInput.value.trim() || sessionStorage.getItem(tokenKey) || "";
+    return (tokenInput && tokenInput.value.trim()) || inMemoryAdminToken || "";
   }
 
   function bindSectionNav() {
@@ -251,7 +342,10 @@
       body = await response.json();
     } catch (_) {}
     if (!response.ok && !allowError) {
-      throw new Error((body && (body.error_description || body.error)) || `HTTP ${response.status}`);
+      if (body && body.error === "reauth_required") {
+        throw new Error("Recent authentication is required for this sensitive action. Click 'Sign in as administrator' in Overview to re-authenticate, then try again.");
+      }
+      throw new Error((body && (body.error_description || body.errorDescription || body.error)) || `HTTP ${response.status}`);
     }
     return body;
   }
@@ -271,7 +365,9 @@
       accountNamespace: row.dataset.clientAccountNamespace || "global",
       visibleLoginMethods: splitLines(row.dataset.clientVisibleLoginMethods || ""),
       issuerTokenAudience: row.dataset.clientIssuerTokenAudience || "",
-      issuerTokenTtlSeconds: row.dataset.clientIssuerTokenTtlSeconds || ""
+      issuerTokenTtlSeconds: row.dataset.clientIssuerTokenTtlSeconds || "",
+      hasPreviousSecret: row.dataset.clientHasPreviousSecret === "true",
+      previousSecretExpiresAt: row.dataset.clientPreviousSecretExpiresAt || ""
     };
   }
 
@@ -326,9 +422,15 @@
     };
   }
 
-  function cloneClientFromRow(row) {
+  async function cloneClientFromRow(row) {
     const source = clientFromRow(row);
-    const requested = window.prompt("Clone application with env subdomain", "dev");
+    const requested = await openConfirmDialog({
+      title: "Clone application",
+      message: `Create a draft copy of ${source.name || source.id} with redirect URIs and origins rewritten for an environment subdomain.`,
+      confirmLabel: "Create draft",
+      inputLabel: "Environment subdomain",
+      defaultValue: "dev"
+    });
     if (requested === null) return;
     const client = cloneClient(source, requested);
     if (!client) {
@@ -358,6 +460,16 @@
     form.elements.issuerTokenAudience.value = client.issuerTokenAudience || client.issuer_token_audience || "";
     form.elements.issuerTokenTtlSeconds.value = client.issuerTokenTtlSeconds || client.issuer_token_ttl_seconds || "";
     form.elements.clientSecret.value = "";
+    if (form.elements.rotateSecretGraceSeconds) form.elements.rotateSecretGraceSeconds.value = "0";
+    if (form.elements.clearPreviousSecret) form.elements.clearPreviousSecret.checked = false;
+    const prevNote = $("zeroth-client-previous-secret-note");
+    if (prevNote) {
+      const hasPrev = Boolean(client.hasPreviousSecret || client.has_previous_secret);
+      const prevExp = client.previousSecretExpiresAt || client.previous_secret_expires_at;
+      prevNote.textContent = hasPrev
+        ? `A previous rotated secret is still active until ${displayTime(prevExp)}.`
+        : "Leave blank to keep the current secret.";
+    }
     form.elements.disabled.checked = Boolean(client.disabled);
     editorMode.textContent = client.id ? "Edit" : "New";
     form.elements.id.disabled = Boolean(client.id);
@@ -370,6 +482,8 @@
   function resetClientForm(focus = false) {
     form.reset();
     form.elements.id.disabled = false;
+    const prevNote = $("zeroth-client-previous-secret-note");
+    if (prevNote) prevNote.textContent = "Leave blank to keep the current secret.";
     editorMode.textContent = "New";
     setMessage("");
     if (focus) {
@@ -383,6 +497,7 @@
     refreshTenantClientPicker();
     rows.replaceChildren();
     setCountLabel(count, clients.length, "clients");
+    setMetric("zeroth-metric-clients", clients.length);
     if (clients.length === 0) {
       renderEmptyRows(rows, 11);
       return;
@@ -404,6 +519,10 @@
       row.dataset.clientVisibleLoginMethods = visibleLoginMethodsForClient(client).join("\n");
       row.dataset.clientIssuerTokenAudience = client.issuerTokenAudience || client.issuer_token_audience || "";
       row.dataset.clientIssuerTokenTtlSeconds = client.issuerTokenTtlSeconds || client.issuer_token_ttl_seconds || "";
+      const hasPrevSecret = Boolean(client.hasPreviousSecret || client.has_previous_secret);
+      const prevSecretExp = client.previousSecretExpiresAt || client.previous_secret_expires_at || "";
+      row.dataset.clientHasPreviousSecret = String(hasPrevSecret);
+      row.dataset.clientPreviousSecretExpiresAt = prevSecretExp ? String(prevSecretExp) : "";
 
       const name = document.createElement("td");
       setText(name, client.name, "zeroth-row-title");
@@ -411,7 +530,17 @@
 
       const type = document.createElement("td");
       setText(type, client.confidential ? "Confidential" : "Public");
-      setText(type, client.confidential && client.hasSecret ? "Secret set" : client.confidential ? "No secret" : "-", "zeroth-row-meta");
+      setText(
+        type,
+        client.confidential && client.hasSecret && hasPrevSecret
+          ? "Secret set (rotating)"
+          : client.confidential && client.hasSecret
+          ? "Secret set"
+          : client.confidential
+          ? "No secret"
+          : "-",
+        "zeroth-row-meta"
+      );
 
       const state = document.createElement("td");
       const statePill = document.createElement("span");
@@ -475,6 +604,7 @@
 
   function renderProviderRows(providers) {
     providerRows.replaceChildren();
+    setMetric("zeroth-metric-providers", providers.filter((p) => p.enabled).length);
     if (providers.length === 0) {
       renderEmptyRows(providerRows, 7);
       return;
@@ -536,6 +666,7 @@
 
   function renderLocalAuthRows(methods) {
     localAuthRows.replaceChildren();
+    setMetric("zeroth-metric-local-auth", methods.filter((m) => m.enabled).length);
     if (methods.length === 0) {
       renderEmptyRows(localAuthRows, 6);
       return;
@@ -607,6 +738,8 @@
     const ok = body && body.ok === true;
     dbStatus.textContent = ok ? "Ready" : "Needs setup";
     dbStatus.className = ok ? "zeroth-status zeroth-status-ok" : "zeroth-status zeroth-status-warn";
+    const ensureBtn = $("zeroth-db-ensure");
+    if (ensureBtn) ensureBtn.hidden = ok || !body || Object.keys(body).length === 0;
     setCountLabel(dbClientCount, (body && body.clientCount) || 0, "clients");
     dbStatusRows.replaceChildren();
 
@@ -674,6 +807,7 @@
   function renderUserRows(users) {
     userRows.replaceChildren();
     setCountLabel(userCount, users.length, "users");
+    setMetric("zeroth-metric-users", users.length);
     if (users.length === 0) {
       renderEmptyRows(userRows, 7);
       return;
@@ -762,6 +896,7 @@
   function renderEventRows(events) {
     eventRows.replaceChildren();
     setCountLabel(eventCount, events.length, "events");
+    setMetric("zeroth-metric-events", events.length);
     if (events.length === 0) { renderEmptyRows(eventRows, 5); return; }
     for (const event of events) {
       const row = document.createElement("tr");
@@ -1006,11 +1141,16 @@
     } finally { if (epoch === provisioningEpoch) setProvisioningBusy(false); }
   }
 
-  function confirmLifecycleChange(previous, enabled) {
+  async function confirmLifecycleChange(previous, enabled) {
     if (Boolean(previous) === enabled) return true;
-    return window.confirm(enabled
-      ? "Require provisioned users? Existing tenant grants will be revoked, possibly including this session. Users without an active provisioned record cannot sign in until initial provisioning succeeds."
-      : "Stop requiring provisioned users? Previously unknown signed corporate identities may sign in without a provisioned record. Inactive or deleted member records will still deny access.");
+    return openConfirmDialog({
+      title: enabled ? "Require provisioned users?" : "Stop requiring provisioned users?",
+      message: enabled
+        ? "Existing tenant grants will be revoked, possibly including this session. Users without an active provisioned record cannot sign in until initial provisioning succeeds."
+        : "Previously unknown signed corporate identities may sign in without a provisioned record. Inactive or deleted member records will still deny access.",
+      confirmLabel: enabled ? "Enable requirement" : "Disable requirement",
+      danger: enabled
+    });
   }
 
   async function saveScim(event) {
@@ -1020,7 +1160,7 @@
     const enabled = scimForm.elements.enabled.checked;
     const tokenBinding = scimForm.elements.tokenBinding.value.trim() || null;
     if (tokenBinding && !/^TENANT_[A-Z0-9_]+_SCIM_TOKEN$/.test(tokenBinding)) throw new Error("Enter a SCIM secret binding such as TENANT_ACME_SCIM_TOKEN. Never paste a token value.");
-    if (!confirmLifecycleChange(scimStatus.enabled, enabled)) return;
+    if (!(await confirmLifecycleChange(scimStatus.enabled, enabled))) return;
     const epoch = provisioningEpoch; setProvisioningBusy(true);
     try {
       await api(`/tenants/provisioning?tenant_id=${encodeURIComponent(tenant.id)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({tenantId:tenant.id,enabled,tokenBinding}) });
@@ -1039,9 +1179,14 @@
     const payload = {tenantId:tenant.id,enabled:directoryForm.elements.enabled.checked,customerId:optional("customerId"),delegatedAdminEmail:optional("delegatedAdminEmail"),serviceAccountSecretBinding:optional("serviceAccountSecretBinding")};
     if (payload.customerId === "my_customer") throw new Error("Use the exact pinned Google Workspace customer ID, not my_customer");
     if (payload.serviceAccountSecretBinding && !/^TENANT_[A-Z0-9_]+_GOOGLE_DIRECTORY_SERVICE_ACCOUNT$/.test(payload.serviceAccountSecretBinding)) throw new Error("Enter a service-account secret binding such as TENANT_ACME_GOOGLE_DIRECTORY_SERVICE_ACCOUNT. Never paste the JSON key.");
-    if (Boolean(directoryStatus.enabled) !== payload.enabled && !window.confirm(payload.enabled
-      ? "Enable automatic directory polling? Managed access becomes permanent after first activation, existing tenant grants are revoked, and users require active directory records from a complete fresh sync."
-      : "Pause directory polling? Managed access remains enforced. New sign-ins and online grants will be denied once the last completed sync is more than 15 minutes old.")) return;
+    if (Boolean(directoryStatus.enabled) !== payload.enabled && !(await openConfirmDialog({
+      title: payload.enabled ? "Enable directory polling?" : "Pause directory polling?",
+      message: payload.enabled
+        ? "Managed access becomes permanent after first activation, existing tenant grants are revoked, and users require active directory records from a complete fresh sync."
+        : "Managed access remains enforced. New sign-ins and online grants will be denied once the last completed sync is more than 15 minutes old.",
+      confirmLabel: payload.enabled ? "Enable polling" : "Pause polling",
+      danger: true
+    }))) return;
     const epoch = provisioningEpoch; setProvisioningBusy(true);
     try {
       await api("/tenants/google-directory-config", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
@@ -1055,7 +1200,12 @@
   async function syncDirectory() {
     if (!editingTenant || !directoryStatus || !directoryStatus.enabled || !directoryStatus.credentialsConfigured) throw new Error("Enable and configure Directory sync before running it");
     const tenant = editingTenant;
-    if (!window.confirm(`Run a full Directory sync for ${tenant.name}? Confirmed inactive members can lose tenant access and have their local grants revoked.`)) return;
+    if (!(await openConfirmDialog({
+      title: "Run full directory sync?",
+      message: `Run a full Directory sync for ${tenant.name}? Confirmed inactive members can lose tenant access and have their local grants revoked.`,
+      confirmLabel: "Run sync",
+      danger: true
+    }))) return;
     const epoch = provisioningEpoch; setProvisioningBusy(true);
     $("zeroth-provisioning-intro").textContent = `Running a full directory sync for ${tenant.name}…`;
     try {
@@ -1313,14 +1463,24 @@
     event.preventDefault();
     if (serviceBusy) return;
     const payload = serviceClientPayload();
-    if (editingServiceClient && !window.confirm(`Save changes to ${payload.name}? This advances its revision. Introspection will reject previously issued tokens; offline JWTs remain valid until expiry.`)) return;
+    if (editingServiceClient && !(await openConfirmDialog({
+      title: `Save changes to ${payload.name}?`,
+      message: "This advances its revision. Introspection will reject previously issued tokens; offline JWTs remain valid until expiry.",
+      confirmLabel: "Save changes",
+      danger: true
+    }))) return;
     await persistServiceClient(payload, `Saved ${payload.name}. ${editingServiceClient ? "The client revision has advanced." : "The machine identity is registered."}`);
   }
 
   async function changeServiceClient(client, revokeOnly = false) {
     if (serviceBusy) return;
     const action = revokeOnly ? "Revoke issued tokens" : client.disabled ? "Enable service client" : "Disable service client";
-    if (!window.confirm(`${action} ${client.name}? This advances its revision. Introspection enforces the change; offline JWTs can remain valid until expiry.${revokeOnly ? " The service can request new tokens with its registered signing keys." : ""}`)) return;
+    if (!(await openConfirmDialog({
+      title: `${action}?`,
+      message: `${action} ${client.name}? This advances its revision. Introspection enforces the change; offline JWTs can remain valid until expiry.${revokeOnly ? " The service can request new tokens with its registered signing keys." : ""}`,
+      confirmLabel: action,
+      danger: revokeOnly || !client.disabled
+    }))) return;
     const payload = {id:client.id, tenantId:client.tenantId, name:client.name, audiences:client.audiences, scopes:client.scopes, publicJwks:client.publicJwks, tokenTtlSeconds:client.tokenTtlSeconds, disabled:revokeOnly ? client.disabled : !client.disabled, expectedRevision:client.revision};
     // Revalidate the public-only boundary before serializing a cached resource.
     payload.publicJwks = publicServiceJwks(JSON.stringify(payload.publicJwks));
@@ -1441,8 +1601,21 @@
     });
   }
 
+  async function ensureDbSchema() {
+    const button = $("zeroth-db-ensure");
+    setButtonBusy(button, true, "Applying…");
+    try {
+      await api(dbEnsureEndpoint, { method: "POST" });
+      await loadAdmin();
+      setMessage("Database migrations applied.");
+    } finally {
+      setButtonBusy(button, false);
+    }
+  }
+
   async function saveClient(event) {
     event.preventDefault();
+    const submitBtn = form.querySelector("button[type='submit']");
     const data = new FormData(form);
     const payload = {
       id: form.elements.id.value.trim(),
@@ -1465,29 +1638,63 @@
       disabled: form.elements.disabled.checked
     };
     const secret = (data.get("clientSecret") || "").trim();
-    if (secret) payload.clientSecret = secret;
-    await api(clientsEndpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    form.elements.clientSecret.value = "";
-    setMessage("Saved");
-    await loadClients();
+    if (secret) {
+      payload.clientSecret = secret;
+      const graceRaw = Number.parseInt(String(data.get("rotateSecretGraceSeconds") || "0"), 10);
+      if (Number.isInteger(graceRaw) && graceRaw > 0) {
+        payload.rotateSecretGraceSeconds = graceRaw;
+      }
+    }
+    if (form.elements.clearPreviousSecret && form.elements.clearPreviousSecret.checked) {
+      payload.clearPreviousSecret = true;
+    }
+    setButtonBusy(submitBtn, true, "Saving…");
+    try {
+      await api(clientsEndpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      form.elements.clientSecret.value = "";
+      if (form.elements.rotateSecretGraceSeconds) form.elements.rotateSecretGraceSeconds.value = "0";
+      if (form.elements.clearPreviousSecret) form.elements.clearPreviousSecret.checked = false;
+      setMessage("Saved");
+      await loadClients();
+    } finally {
+      setButtonBusy(submitBtn, false);
+    }
   }
 
-  async function disableClient(row) {
+  async function disableClient(row, button) {
     const client = clientFromRow(row);
-    await api(`${clientsEndpoint}?client_id=${encodeURIComponent(client.id)}`, { method: "DELETE" });
-    setMessage("Disabled");
-    await loadClients();
+    if (!(await openConfirmDialog({
+      title: `Disable ${client.name || client.id}?`,
+      message: `Disabling ${client.name || client.id} immediately blocks new authorizations and token exchanges for this application.`,
+      confirmLabel: "Disable application",
+      danger: true
+    }))) return;
+    setButtonBusy(button, true, "Disabling…");
+    try {
+      await api(`${clientsEndpoint}?client_id=${encodeURIComponent(client.id)}`, { method: "DELETE" });
+      setMessage("Disabled");
+      await loadClients();
+    } finally {
+      setButtonBusy(button, false);
+    }
   }
 
   async function toggleUser(row) {
     const userId = row.dataset.userId || "";
     const disabled = row.dataset.userDisabled === "true";
     const userLabel = row.querySelector(".zeroth-row-title").textContent;
-    if (!window.confirm(disabled ? `Enable ${userLabel}? The user will be able to sign in again.` : `Disable ${userLabel}? Active sessions and refresh tokens will be revoked. Existing short-lived access tokens may remain valid until expiry.`)) return;
+    if (!(await openConfirmDialog({
+      title: disabled ? `Enable ${userLabel}?` : `Disable ${userLabel}?`,
+      message: disabled
+        ? "The user will be able to sign in again."
+        : "Active sessions and refresh tokens will be revoked. Existing short-lived access tokens may remain valid until expiry.",
+      confirmLabel: disabled ? "Enable user" : "Disable user",
+      danger: !disabled
+    }))) return;
     await api(`${usersEndpoint}?user_id=${encodeURIComponent(userId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -1501,7 +1708,14 @@
     const userId = row.dataset.userId || "";
     const admin = row.dataset.userAdmin === "true";
     const userLabel = row.querySelector(".zeroth-row-title").textContent;
-    if (!window.confirm(admin ? `Revoke deployment administrator access for ${userLabel}?` : `Grant ${userLabel} administrator access to the entire Zeroth deployment? This includes all tenants, users, and audit history.`)) return;
+    if (!(await openConfirmDialog({
+      title: admin ? `Revoke admin access for ${userLabel}?` : `Grant admin access to ${userLabel}?`,
+      message: admin
+        ? `Revoke deployment administrator access for ${userLabel}?`
+        : `Grant ${userLabel} administrator access to the entire Zeroth deployment? This includes all tenants, users, and audit history.`,
+      confirmLabel: admin ? "Revoke admin" : "Grant admin",
+      danger: true
+    }))) return;
     await api(`${usersEndpoint}?user_id=${encodeURIComponent(userId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -1567,22 +1781,27 @@
     window.location.assign((result && result.returnTo) || "/admin");
   }
 
+  function clearDisconnectedTables() {
+    renderRows([]);
+    renderDbStatus({});
+    renderUserRows([]);
+    renderProviderRows([]);
+    renderLocalAuthRows([]);
+    renderEventRows([]);
+    renderTenantRows([]);
+    renderServiceRows([]);
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     bindSectionNav();
     window.addEventListener("hashchange", () => setMessage(""));
-    const stored = sessionStorage.getItem(tokenKey) || "";
-    if (stored) {
-      tokenInput.value = stored;
-    }
+    // Actively purge any legacy token persisted in sessionStorage; bootstrap tokens stay in memory only.
+    try { sessionStorage.removeItem(tokenKey); } catch (_) {}
     loadAdmin().catch((error) => {
       status.textContent = "Disconnected";
       setMessage(error.message, true);
       if (rows && !rows.children.length) {
-        renderRows([]);
-        renderDbStatus({});
-        renderUserRows([]);
-        renderProviderRows([]);
-        renderEventRows([]);
+        clearDisconnectedTables();
       }
     });
   });
@@ -1608,8 +1827,8 @@
 
   $("zeroth-admin-token-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    const value = tokenInput.value.trim();
-    if (value) sessionStorage.setItem(tokenKey, value);
+    inMemoryAdminToken = tokenInput.value.trim();
+    try { sessionStorage.removeItem(tokenKey); } catch (_) {}
     loadAdmin().catch((error) => {
       status.textContent = "Disconnected";
       setMessage(error.message, true);
@@ -1617,7 +1836,8 @@
   });
 
   $("zeroth-admin-clear").addEventListener("click", () => {
-    sessionStorage.removeItem(tokenKey);
+    inMemoryAdminToken = "";
+    try { sessionStorage.removeItem(tokenKey); } catch (_) {}
     tokenInput.value = "";
     status.textContent = "Disconnected";
     if (eventFilterForm) eventFilterForm.reset();
@@ -1625,13 +1845,16 @@
     loadAdmin().catch((error) => {
       status.textContent = "Disconnected";
       setMessage(error.message, true);
-      renderRows([]);
-      renderDbStatus({});
-      renderUserRows([]);
-      renderProviderRows([]);
-      renderEventRows([]);
+      clearDisconnectedTables();
     });
   });
+
+  const dbEnsureBtn = $("zeroth-db-ensure");
+  if (dbEnsureBtn) {
+    dbEnsureBtn.addEventListener("click", () => {
+      ensureDbSchema().catch((error) => setMessage(error.message, true));
+    });
+  }
 
   $("zeroth-db-refresh").addEventListener("click", () => {
     loadDbStatus().catch((error) => setMessage(error.message, true));
@@ -1697,9 +1920,9 @@
     if (button.dataset.zerothEditClient) {
       fillForm(clientFromRow(row), true);
     } else if (button.dataset.zerothCloneClient) {
-      cloneClientFromRow(row);
+      cloneClientFromRow(row).catch((error) => setMessage(error.message, true));
     } else if (button.dataset.zerothDisableClient) {
-      disableClient(row).catch((error) => setMessage(error.message, true));
+      disableClient(row, button).catch((error) => setMessage(error.message, true));
     }
   });
 
@@ -1723,8 +1946,19 @@
   $("zeroth-provisioning-refresh").addEventListener("click", () => { if (editingTenant) loadTenantProvisioning(editingTenant).catch((error) => setMessage(error.message, true)); });
   $("zeroth-directory-sync").addEventListener("click", () => syncDirectory().catch((error) => setMessage(error.message, true)));
   $("zeroth-scim-copy").addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText($("zeroth-scim-endpoint").value); setMessage("Copied the tenant SCIM endpoint."); }
-    catch (_) { $("zeroth-scim-endpoint").select(); setMessage("Select and copy the SCIM endpoint from the field."); }
+    const copyBtn = $("zeroth-scim-copy");
+    try {
+      await navigator.clipboard.writeText($("zeroth-scim-endpoint").value);
+      setMessage("Copied the tenant SCIM endpoint.");
+      if (copyBtn instanceof HTMLButtonElement) {
+        const previous = copyBtn.textContent;
+        copyBtn.textContent = "Copied";
+        window.setTimeout(() => { copyBtn.textContent = previous; }, 1800);
+      }
+    } catch (_) {
+      $("zeroth-scim-endpoint").select();
+      setMessage("Select and copy the SCIM endpoint from the field.");
+    }
   });
   tenantForm.addEventListener("submit", (event) => saveTenant(event).catch((error) => setMessage(error.message, true)));
   tenantRows.addEventListener("click", (event) => {

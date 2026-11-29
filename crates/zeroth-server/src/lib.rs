@@ -254,6 +254,10 @@ pub const ROUTES: &[Route] = &[
         path: "/userinfo",
     },
     Route {
+        method: "POST",
+        path: "/userinfo",
+    },
+    Route {
         method: "OPTIONS",
         path: "/userinfo",
     },
@@ -284,6 +288,30 @@ pub const ROUTES: &[Route] = &[
     Route {
         method: "GET",
         path: "/profile-panel.js",
+    },
+    Route {
+        method: "GET",
+        path: "/ui.css",
+    },
+    Route {
+        method: "GET",
+        path: "/admin.css",
+    },
+    Route {
+        method: "GET",
+        path: "/yl-login.css",
+    },
+    Route {
+        method: "GET",
+        path: "/ui.js",
+    },
+    Route {
+        method: "GET",
+        path: "/admin.js",
+    },
+    Route {
+        method: "GET",
+        path: "/yl-login.js",
     },
     Route {
         method: "GET",
@@ -354,6 +382,22 @@ pub const ROUTES: &[Route] = &[
         path: "/identities",
     },
     Route {
+        method: "GET",
+        path: "/passkeys",
+    },
+    Route {
+        method: "PATCH",
+        path: "/passkeys",
+    },
+    Route {
+        method: "DELETE",
+        path: "/passkeys",
+    },
+    Route {
+        method: "OPTIONS",
+        path: "/passkeys",
+    },
+    Route {
         method: "POST",
         path: "/passkeys/register/options",
     },
@@ -400,6 +444,38 @@ pub const ROUTES: &[Route] = &[
     Route {
         method: "OPTIONS",
         path: "/password/login",
+    },
+    Route {
+        method: "POST",
+        path: "/password/change",
+    },
+    Route {
+        method: "OPTIONS",
+        path: "/password/change",
+    },
+    Route {
+        method: "POST",
+        path: "/wallet/challenge",
+    },
+    Route {
+        method: "OPTIONS",
+        path: "/wallet/challenge",
+    },
+    Route {
+        method: "POST",
+        path: "/wallet/verify",
+    },
+    Route {
+        method: "OPTIONS",
+        path: "/wallet/verify",
+    },
+    Route {
+        method: "GET",
+        path: "/client-branding",
+    },
+    Route {
+        method: "POST",
+        path: "/userinfo",
     },
     Route {
         method: "POST",

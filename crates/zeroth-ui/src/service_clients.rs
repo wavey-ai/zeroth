@@ -158,7 +158,8 @@ mod tests {
         assert!(!document.contains("PRIVATE_MATERIAL_MUST_NOT_RENDER"));
         assert!(!document.contains("<img src=x"));
         assert!(document.contains("Revision 3 · 120s tokens"));
-        assert!(document.contains("X-Zeroth-CSRF"));
+        assert!(document.contains("src=\"/admin.js\" defer"));
+        assert!(crate::ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("X-Zeroth-CSRF"));
         assert!(document.contains("No human login is involved"));
         assert!(document.contains("until it expires"));
     }

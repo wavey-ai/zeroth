@@ -571,6 +571,141 @@ pub(super) async fn list_ui(
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(super) async fn maybe_revoke(
+    request: &Request,
+    env: &Env,
+) -> worker::Result<Option<Response>> {
+    use worker::d1::D1Type as V;
+    let content_type = request_header(request, "Content-Type")?;
+    if !content_type_is_form_urlencoded(content_type.as_deref()) {
+        return Ok(None);
+    }
+    let mut copy = request.clone()?;
+    let bytes = match bounded_body(&mut copy).await {
+        Ok(v) => v,
+        Err(_) => return failure("invalid_request", "request exceeds 64 KiB", 413).map(Some),
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(v) => v,
+        Err(_) => return failure("invalid_request", "form must be UTF-8", 400).map(Some),
+    };
+    let form = match parse_form(&text) {
+        Ok(v) => v,
+        Err(message) => return failure("invalid_request", &message, 400).map(Some),
+    };
+    if !service_request(&form) {
+        return Ok(None);
+    }
+    if let Err(message) = validate_transport(&request.url()?) {
+        return failure("invalid_request", message, 400).map(Some);
+    }
+    if request_header(request, "Origin")?.is_some()
+        || request_header(request, "Authorization")?.is_some()
+    {
+        return failure(
+            "invalid_request",
+            "service authentication requires a server request with only private_key_jwt",
+            400,
+        )
+        .map(Some);
+    }
+    if let Err(message) = validate_request(&form, true) {
+        return failure("invalid_request", &message, 400).map(Some);
+    }
+    let id = &form["client_id"];
+    let db = env.d1(D1_BINDING)?;
+    let url = request.url()?;
+    let config = server_config(env, &url);
+    let now = unix_timestamp_seconds();
+    let key = rate_limit_key_from_env(env).map_err(worker_error)?;
+    let ip = rate_limit_request_ip(request)?.unwrap_or_else(|| "missing".into());
+    let subjects = [
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_IP,
+                window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+            },
+            &ip,
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_CLIENT,
+                window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+            },
+            id,
+        ),
+    ];
+    if let Some(blocked) = rate_limit_increment_subjects(&db, &key, now, &subjects).await? {
+        return rate_limit_oauth_error_json(blocked.retry_after_seconds, None).map(Some);
+    }
+    let Some(row) = row(&db, id).await? else {
+        return failure("invalid_client", "service authentication failed", 401).map(Some);
+    };
+    let client = match row.client() {
+        Ok(c) if !c.disabled => c,
+        _ => return failure("invalid_client", "service authentication failed", 401).map(Some),
+    };
+    let endpoint = format!("{}/oauth/revoke", config.issuer().issuer.trim_end_matches('/'));
+    let assertion = match verify_service_client_assertion(
+        &form["client_assertion"],
+        &client,
+        &ServiceAssertionValidation {
+            token_endpoint: endpoint,
+            now: i64::from(now),
+            max_lifetime_seconds: 300,
+            clock_skew_seconds: 0,
+        },
+    ) {
+        Ok(v) => v,
+        Err(_) => return failure("invalid_client", "service authentication failed", 401).map(Some),
+    };
+    let assertion_expiry = match i32::try_from(assertion.exp) {
+        Ok(v) => v,
+        Err(_) => {
+            return failure(
+                "invalid_client",
+                "service assertion expiry is unsupported",
+                401,
+            )
+            .map(Some)
+        }
+    };
+    let assertion_hash = hash_secret(&assertion.jti);
+    let token_hash = hash_secret(&form["token"]);
+    let actor =
+        zeroth_audit::AuditActor::new("service", id).map_err(|e| worker_error(e.to_string()))?;
+    let event = event(request, actor, "service.token.revoke", &row, now, true).await?;
+    let guard = &event.0.event_id;
+    let commit_now = unix_timestamp_seconds();
+    let changes = vec![
+        use_guard(&db, guard, &row, assertion_expiry, commit_now, assertion_expiry)?,
+        db.prepare(CLAIM_ASSERTION_SQL).bind_refs(&[
+            V::Text(id),
+            V::Text(&assertion_hash),
+            V::Integer(assertion_expiry),
+            V::Integer(commit_now),
+        ])?,
+        db.prepare("DELETE FROM zeroth_service_tokens WHERE token_hash=?1 AND client_id=?2")
+            .bind_refs(&[V::Text(&token_hash), V::Text(id)])?,
+        audit_capture::clear_guard(&db, guard)?,
+    ];
+    if commit_credential_transition(&db, changes, &event)
+        .await
+        .is_err()
+    {
+        return failure(
+            "invalid_client",
+            "service assertion replayed or policy changed",
+            401,
+        )
+        .map(Some);
+    }
+    Ok(Some(Response::empty()?))
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(super) async fn maybe_handle(
     request: &Request,
     env: &Env,

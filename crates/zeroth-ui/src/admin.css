@@ -31,6 +31,7 @@
 .zeroth-list-summary { padding: 12px 20px; color: var(--z-muted); font-size: 12px; border-top: 1px solid var(--z-line); }
 .zeroth-admin-notice { position: sticky; top: 12px; z-index: 4; min-height: 0; margin: 0; }
 .zeroth-admin-notice:not(:empty) { margin-bottom: 18px; padding: 12px 16px; border: 1px solid #b6d7ff; border-left: 3px solid var(--z-blue); border-radius: 6px; background: #eef6ff; color: #174576; }
+.zeroth-admin-notice[data-tone="error"]:not(:empty),
 .zeroth-admin-notice[aria-invalid="true"]:not(:empty) { color: #8b1a1f; border-color: #f0bdc0; border-left-color: var(--z-red); background: #fff3f3; }
 .zeroth-form-footer, .zeroth-pagination { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; }
 .zeroth-pagination { padding: 16px 20px; border-top: 1px solid var(--z-line); font-size: 12px; color: var(--z-muted); }

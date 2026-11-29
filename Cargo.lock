@@ -4789,10 +4789,7 @@ dependencies = [
 name = "zeroth-server"
 version = "0.2.0"
 dependencies = [
- "zeroth-core",
  "zeroth-oidc",
- "zeroth-providers",
- "zeroth-storage",
 ]
 
 [[package]]

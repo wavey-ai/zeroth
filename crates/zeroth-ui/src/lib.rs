@@ -16,7 +16,8 @@ use zeroth_providers::well_known;
 const TRANSPARENT_PIXEL_DATA_URI: &str =
     "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 
-const YL_VIN_LOGIN_CSS: &str = r#"
+/// Stylesheet for the dedicated yl-vin login surface.
+pub const YL_VIN_LOGIN_CSS: &str = r#"
 :root {
   color-scheme: light;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
@@ -149,6 +150,21 @@ body {
   min-height: 44px;
 }
 
+.yl-login-alert {
+  border: 1px solid #f0bdc0;
+  border-left: 3px solid #cf222e;
+  border-radius: 8px;
+  background: #fff3f3;
+  color: #8b1a1f;
+  padding: 10px 12px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.yl-login-alert[hidden] {
+  display: none;
+}
+
 @media (max-width: 420px) {
   .yl-login-inner {
     gap: 24px;
@@ -161,12 +177,27 @@ body {
 }
 "#;
 
-const YL_VIN_LOGIN_SCRIPT: &str = r#"
+/// Client-side script for the dedicated yl-vin login surface.
+pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
 (() => {
   const form = document.getElementById("zeroth-magic-link-form");
   const waiting = document.getElementById("zeroth-magic-link-waiting");
+  const waitingText = waiting ? waiting.querySelector("p") : null;
   const reset = document.getElementById("zeroth-magic-link-reset");
+  const alertBox = document.getElementById("zeroth-yl-alert");
+  const defaultWaitingText = waitingText ? waitingText.textContent : "Check your email to finish signing in.";
   let pollTimer = null;
+
+  const showAlert = (message) => {
+    if (!alertBox) return;
+    if (!message) {
+      alertBox.textContent = "";
+      alertBox.hidden = true;
+      return;
+    }
+    alertBox.textContent = message;
+    alertBox.hidden = false;
+  };
 
   const stopPolling = () => {
     if (pollTimer !== null) window.clearTimeout(pollTimer);
@@ -183,7 +214,7 @@ const YL_VIN_LOGIN_SCRIPT: &str = r#"
           headers: { Accept: "application/json", "Content-Type": "application/json" },
           body: JSON.stringify({ pollToken })
         });
-        const body = await response.json();
+        const body = await response.json().catch(() => ({}));
         if (response.ok && body.status === "complete") {
           stopPolling();
           window.location.assign(body.returnTo || returnTo);
@@ -191,6 +222,9 @@ const YL_VIN_LOGIN_SCRIPT: &str = r#"
         }
         if (response.status === 409 || body.status === "expired" || body.status === "not_found") {
           stopPolling();
+          if (waitingText) {
+            waitingText.textContent = "This sign-in link has expired or was already used. Request a new email link below.";
+          }
           return;
         }
       } catch (_) {}
@@ -202,6 +236,7 @@ const YL_VIN_LOGIN_SCRIPT: &str = r#"
   if (form) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      showAlert("");
       const data = new FormData(form);
       const payload = {
         email: String(data.get("email") || "").trim(),
@@ -209,7 +244,12 @@ const YL_VIN_LOGIN_SCRIPT: &str = r#"
         returnTo: String(data.get("returnTo") || "").trim()
       };
       const button = form.querySelector("button[type='submit']");
-      if (button) button.disabled = true;
+      const originalLabel = button ? button.textContent : "";
+      if (button) {
+        button.disabled = true;
+        button.setAttribute("aria-busy", "true");
+        button.textContent = "Sending…";
+      }
       try {
         const response = await fetch(form.action, {
           method: "POST",
@@ -218,18 +258,23 @@ const YL_VIN_LOGIN_SCRIPT: &str = r#"
           body: JSON.stringify(payload)
         });
         const body = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(body.error || body.message || "Sign in failed");
+        if (!response.ok) throw new Error(body.errorDescription || body.error_description || body.error || body.message || "Sign in failed");
         if (body.returnTo) {
           window.location.assign(body.returnTo);
           return;
         }
+        if (waitingText) waitingText.textContent = defaultWaitingText;
         form.hidden = true;
         if (waiting) waiting.hidden = false;
         startPolling(payload.returnTo || window.location.href, body.pollToken);
       } catch (error) {
-        window.alert(error instanceof Error ? error.message : "Sign in failed");
+        showAlert(error instanceof Error ? error.message : "Sign in failed");
       } finally {
-        if (button) button.disabled = false;
+        if (button) {
+          button.disabled = false;
+          button.removeAttribute("aria-busy");
+          button.textContent = originalLabel;
+        }
       }
     });
   }
@@ -237,6 +282,8 @@ const YL_VIN_LOGIN_SCRIPT: &str = r#"
   if (reset) {
     reset.addEventListener("click", () => {
       stopPolling();
+      showAlert("");
+      if (waitingText) waitingText.textContent = defaultWaitingText;
       if (waiting) waiting.hidden = true;
       if (form) {
         form.hidden = false;
@@ -505,7 +552,7 @@ textarea:focus-visible {
   --z-yl-surface-raised: #1d1823;
   --z-yl-text: #f8f7fb;
   --z-yl-muted: #a9a6b4;
-  --z-yl-dim: #74717e;
+  --z-yl-dim: #9d9aa8;
   --z-yl-pink: #ff2582;
   --z-yl-pink-soft: #ff6bb8;
   --z-yl-red: #ff0d1a;
@@ -1425,6 +1472,132 @@ textarea:focus-visible {
   color: var(--z-muted);
 }
 
+.zeroth-skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 8px;
+  z-index: 100;
+  border-radius: 6px;
+  background: var(--z-ink);
+  color: #ffffff;
+  padding: 8px 12px;
+  font-weight: 600;
+}
+
+.zeroth-skip-link:focus {
+  left: 12px;
+  text-decoration: none;
+}
+
+.zeroth-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.zeroth-account-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+  border: 1px solid #b6d7ff;
+  border-left: 3px solid var(--z-blue);
+  border-radius: 6px;
+  background: #eef6ff;
+  color: #174576;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+.zeroth-account-alert[data-tone="error"] {
+  border-color: #f0bdc0;
+  border-left-color: var(--z-red);
+  background: #fff3f3;
+  color: #8b1a1f;
+}
+
+.zeroth-account-alert[data-tone="ok"] {
+  border-color: #aceebb;
+  border-left-color: var(--z-green);
+  background: var(--z-green-soft);
+  color: #115826;
+}
+
+.zeroth-danger-zone {
+  border-color: #f0bdc0;
+}
+
+.zeroth-danger-zone .zeroth-panel-header {
+  background: #fff8f8;
+  border-bottom-color: #f0bdc0;
+}
+
+.zeroth-danger-zone .zeroth-panel-title {
+  color: var(--z-red);
+}
+
+.zeroth-passkey-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.zeroth-passkey-rename {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zeroth-passkey-rename input {
+  width: 150px;
+  min-height: 30px;
+  border: 1px solid var(--z-line-strong);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.zeroth-password-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.zeroth-password-input-row input {
+  flex: 1 1 auto;
+}
+
+.zeroth-dialog {
+  border: 1px solid var(--z-line);
+  border-radius: 10px;
+  width: min(520px, calc(100vw - 28px));
+  padding: 0;
+  max-height: 85vh;
+  overflow: auto;
+  color: var(--z-text);
+  box-shadow: 0 20px 70px rgba(0, 0, 0, 0.22);
+}
+
+.zeroth-dialog::backdrop {
+  background: rgba(17, 24, 39, 0.5);
+}
+
+.zeroth-dialog-body {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+.zeroth-dialog-message {
+  margin: 0;
+  color: var(--z-text);
+  line-height: 1.5;
+}
+
 @media (max-width: 1120px) {
   .zeroth-shell {
     grid-template-columns: 1fr;
@@ -1489,6 +1662,10 @@ textarea:focus-visible {
   .zeroth-row form {
     grid-column: 2;
     justify-self: start;
+  }
+
+  .zeroth-action {
+    min-height: 40px;
   }
 
   .zeroth-table {
@@ -1772,6 +1949,20 @@ pub struct SessionUi {
     pub current: bool,
     pub created_at: Option<String>,
     pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// Registered WebAuthn passkey shown in the account UI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PasskeyUi {
+    pub credential_id: String,
+    pub label: Option<String>,
+    pub transports: Vec<String>,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub created_at: Option<String>,
+    pub last_used_at: Option<String>,
 }
 
 /// OIDC application/client shown in the compact admin view.
@@ -1803,6 +1994,8 @@ pub struct ClientAdminUi {
     pub visible_login_methods: Vec<String>,
     pub disabled: bool,
     pub has_secret: bool,
+    pub has_previous_secret: bool,
+    pub previous_secret_expires_at: Option<String>,
 }
 
 /// Upstream provider readiness row shown in the Zeroth management UI.
@@ -1972,6 +2165,9 @@ pub struct ZerothUiState {
     pub product_name: String,
     pub theme: ZerothUiTheme,
     pub profile: Option<ProfileUi>,
+    pub show_admin_link: bool,
+    pub has_password: bool,
+    pub passkeys: Vec<PasskeyUi>,
     pub providers: Vec<ProviderUi>,
     pub identities: Vec<IdentityUi>,
     pub sessions: Vec<SessionUi>,
@@ -1985,6 +2181,9 @@ impl ZerothUiState {
             product_name: "Zeroth".to_owned(),
             theme: ZerothUiTheme::default(),
             profile: None,
+            show_admin_link: true,
+            has_password: false,
+            passkeys: Vec::new(),
             providers: vec![
                 ProviderUi::apple(false),
                 ProviderUi::google(false),
@@ -2042,12 +2241,11 @@ pub fn render_account_document(state: ZerothUiState) -> String {
                 "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
                 "<meta name=\"theme-color\" content=\"#f5f5f7\">",
                 "<link rel=\"icon\" href=\"{}\">",
-                "<title>Sign in</title><style>{}</style></head><body>{}<script>{}</script></body></html>"
+                "<title>Sign in</title><link rel=\"stylesheet\" href=\"/yl-login.css\"></head>",
+                "<body>{}<script src=\"/yl-login.js\" defer></script></body></html>"
             ),
             favicon,
-            YL_VIN_LOGIN_CSS,
             render_yl_vin_login_html(&state),
-            YL_VIN_LOGIN_SCRIPT
         );
     }
 
@@ -2059,15 +2257,21 @@ pub fn render_account_document(state: ZerothUiState) -> String {
         .map(escape_text)
         .unwrap_or_else(|| "/favicon.svg".to_owned());
     let theme_css = state.theme.css();
+    let theme_style = if theme_css.is_empty() {
+        String::new()
+    } else {
+        format!("<style>{theme_css}</style>")
+    };
     let html = render_account_html(state);
     format!(
         concat!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<link rel=\"icon\" href=\"{}\">",
-            "<title>{}</title><style>{}{}</style></head><body>{}<script src=\"/profile-menu.js\" defer></script><script>{}</script></body></html>"
+            "<title>{}</title><link rel=\"stylesheet\" href=\"/ui.css\">{}</head>",
+            "<body>{}<script src=\"/profile-menu.js\" defer></script><script src=\"/ui.js\" defer></script></body></html>"
         ),
-        favicon, title, ZEROTH_UI_CSS, theme_css, html, ZEROTH_UI_SCRIPT
+        favicon, title, theme_style, html
     )
 }
 
@@ -2112,6 +2316,7 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
                 .unwrap_or(&config.redirect_uri);
             format!(
                 concat!(
+                    "<div id=\"zeroth-yl-alert\" class=\"yl-login-alert\" role=\"alert\" hidden></div>",
                     "<form id=\"zeroth-magic-link-form\" class=\"yl-login-email\" method=\"post\" action=\"{}\">",
                     "<input type=\"hidden\" name=\"clientId\" value=\"{}\">",
                     "<input type=\"hidden\" name=\"returnTo\" value=\"{}\">",
@@ -2119,7 +2324,7 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
                     "<input id=\"zeroth-magic-email\" name=\"email\" type=\"email\" autocomplete=\"email\" inputmode=\"email\" placeholder=\"Email\" required>",
                     "<button type=\"submit\">Continue with email</button></form>",
                     "<div id=\"zeroth-magic-link-waiting\" class=\"yl-login-waiting\" hidden>",
-                    "<p>Check your email to finish signing in.</p>",
+                    "<p role=\"status\" aria-live=\"polite\">Check your email to finish signing in.</p>",
                     "<button id=\"zeroth-magic-link-reset\" class=\"yl-login-reset\" type=\"button\">Use a different email</button></div>"
                 ),
                 escape_text(&action),
@@ -2134,6 +2339,9 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
     )
 }
 
+/// Stylesheet for the Zeroth administration surface.
+pub const ZEROTH_CLIENTS_ADMIN_CSS: &str = include_str!("admin.css");
+
 /// Renders the registered-client management UI body as server-side HTML.
 pub fn render_clients_admin_html(state: ClientsAdminUiState) -> String {
     view! { <ClientsAdminApp state=state /> }.to_html()
@@ -2146,13 +2354,11 @@ pub fn render_clients_admin_document(state: ClientsAdminUiState) -> String {
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">",
-            "<title>{} Administration</title><style>{}</style><style>{}</style></head><body>{}<script src=\"/profile-menu.js\" defer></script><script>{}</script></body></html>"
+            "<title>{} Administration</title><link rel=\"stylesheet\" href=\"/ui.css\"><link rel=\"stylesheet\" href=\"/admin.css\"></head>",
+            "<body>{}<script src=\"/profile-menu.js\" defer></script><script src=\"/admin.js\" defer></script></body></html>"
         ),
         escape_text(&state.product_name),
-        ZEROTH_UI_CSS,
-        include_str!("admin.css"),
         render_clients_admin_html(state),
-        ZEROTH_CLIENTS_ADMIN_SCRIPT
     )
 }
 
@@ -2176,6 +2382,9 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
         product_name,
         theme,
         profile,
+        show_admin_link,
+        has_password,
+        passkeys,
         providers,
         identities,
         sessions,
@@ -2234,6 +2443,13 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     let profile_action = endpoint_url(&config, "/profile");
     let logout_action = endpoint_url(&config, "/logout");
     let sessions_action = endpoint_url(&config, "/sessions");
+    let sessions_others_action = {
+        let separator = if sessions_action.contains('?') { '&' } else { '?' };
+        format!("{sessions_action}{separator}scope=others")
+    };
+    let passkeys_action = endpoint_url(&config, "/passkeys");
+    let password_change_action = endpoint_url(&config, "/password/change");
+    let delete_account_action = endpoint_url(&config, "/account");
     let csrf_token = config.csrf_token.clone().unwrap_or_default();
     let signed_in_account_mode = signed_in && config.link_identities;
     let signed_in_login_flow = signed_in && !config.link_identities;
@@ -2264,6 +2480,11 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     } else {
         "zeroth-panel"
     };
+    let danger_panel_class = if login_mode {
+        "zeroth-panel zeroth-danger-zone zeroth-hidden"
+    } else {
+        "zeroth-panel zeroth-danger-zone"
+    };
     let login_panel_class = if login_mode {
         "zeroth-panel zeroth-login-card"
     } else {
@@ -2278,11 +2499,6 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
         "zeroth-status-row"
     } else {
         "zeroth-status-row zeroth-hidden"
-    };
-    let credential_auth_class = if signed_in {
-        "zeroth-auth-group zeroth-hidden"
-    } else {
-        "zeroth-auth-group"
     };
     let login_intro_copy = config
         .return_to
@@ -2330,16 +2546,6 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     } else {
         "zeroth-current-session zeroth-hidden"
     };
-    let passkey_login_class = if signed_in {
-        "zeroth-login-actions zeroth-hidden"
-    } else {
-        "zeroth-login-actions"
-    };
-    let passkey_register_class = if signed_in {
-        "zeroth-form zeroth-passkey-register-form"
-    } else {
-        "zeroth-form zeroth-passkey-register-form zeroth-hidden"
-    };
     let login_panel_title = if signed_in_account_mode {
         "Sign-in methods"
     } else if signed_in_login_flow {
@@ -2360,6 +2566,15 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     let magic_link_action = endpoint_url(&config, "/magic-links");
     let wallet_challenge_action = endpoint_url(&config, "/wallet/challenge");
     let wallet_verify_action = endpoint_url(&config, "/wallet/verify");
+    let has_other_sessions = sessions.iter().any(|session| !session.current);
+    let has_identities = !identities.is_empty();
+    let has_sessions = !sessions.is_empty();
+    let has_applications = !applications.is_empty();
+    let has_passkeys = !passkeys.is_empty();
+    let passkey_count_label = format!("{} saved", passkeys.len());
+    let password_status_label = if has_password { "Configured" } else { "Not set" };
+    let password_submit_label = if has_password { "Update password" } else { "Set password" };
+    let show_admin_attr = if show_admin_link { "true" } else { "false" };
     let provider_rows = providers
         .into_iter()
         .map(|provider| provider_row(&config, provider, signed_in))
@@ -2372,8 +2587,12 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
         .into_iter()
         .map(|session| session_row(&logout_action, &sessions_action, &csrf_token, session))
         .collect_view();
+    let passkey_rows = passkeys
+        .into_iter()
+        .map(|passkey| passkey_row(&passkeys_action, &csrf_token, passkey))
+        .collect_view();
     let application_rows = applications.into_iter().map(application_row).collect_view();
-    let magic_link_section = (config.allow_local_login && config.show_magic_link_login).then(|| {
+    let magic_link_section = (!signed_in && config.allow_local_login && config.show_magic_link_login).then(|| {
         view! {
             <div class="zeroth-auth-group">
                 <div class="zeroth-divider">"Continue with email"</div>
@@ -2383,23 +2602,23 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                     <div class="zeroth-login-actions">
                         <div class="zeroth-field">
                             <label for="zeroth-magic-email">"Email"</label>
-                            <input id="zeroth-magic-email" name="email" type="email" autocomplete="username webauthn" placeholder="you@example.com" />
+                            <input id="zeroth-magic-email" name="email" type="email" autocomplete="username webauthn" placeholder="you@example.com" required=true />
                         </div>
                         <button class="zeroth-action zeroth-primary" type="submit">"Continue"</button>
                     </div>
                 </form>
-                <div id="zeroth-magic-link-waiting" style="display:none" class="zeroth-login-actions">
-                    <p class="zeroth-row-meta">"Check your email — click the link to sign in. This page will update automatically."</p>
-                    <button class="zeroth-action" type="button" onclick="document.getElementById('zeroth-magic-link-form').style.display='';document.getElementById('zeroth-magic-link-waiting').style.display='none';zerothMagicLinkStopPolling();">"Use a different email"</button>
+                <div id="zeroth-magic-link-waiting" hidden=true class="zeroth-login-actions">
+                    <p id="zeroth-magic-link-waiting-text" class="zeroth-row-meta" role="status" aria-live="polite">"Check your email — click the link to sign in. This page will update automatically."</p>
+                    <button id="zeroth-magic-link-reset" class="zeroth-action" type="button">"Use a different email"</button>
                 </div>
             </div>
         }
     });
-    let passkey_section = (config.allow_local_login && config.show_passkey_login).then(|| {
+    let login_passkey_section = (!signed_in && config.allow_local_login && config.show_passkey_login).then(|| {
         view! {
             <div>
                 <div class="zeroth-divider">"Passkey"</div>
-                <div class=passkey_login_class>
+                <div class="zeroth-login-actions">
                     <div>
                         <div class="zeroth-row-title">"Use Face ID or Touch ID"</div>
                         <div class="zeroth-row-meta" id="zeroth-account-passkey-status" role="status" aria-live="polite">"Ready"</div>
@@ -2414,24 +2633,62 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                         "Use passkey"
                     </button>
                 </div>
-                <form class=passkey_register_class id="zeroth-account-passkey-register-form">
-                    <input type="hidden" name="clientId" value=config.client_id.clone() />
-                    <input type="hidden" name="returnTo" value=login_return_to.clone() />
-                    <input type="hidden" name="_csrf" value=csrf_token.clone() />
-                    <div class="zeroth-login-actions">
-                        <div class="zeroth-field">
-                            <label for="zeroth-account-passkey-label">"New passkey"</label>
-                            <input id="zeroth-account-passkey-label" name="label" type="text" autocomplete="off" />
-                        </div>
-                        <button class="zeroth-action" type="submit">"Save passkey"</button>
-                    </div>
-                </form>
             </div>
+        }
+    });
+    let more_options_section = (!signed_in && config.allow_local_login).then(|| {
+        view! {
+            <details class="zeroth-more-options">
+                <summary>"More options"</summary>
+                {login_passkey_section}
+                <div class="zeroth-auth-group">
+                    <div class="zeroth-divider">"Wallet"</div>
+                    <div class="zeroth-login-actions">
+                        <div>
+                            <div class="zeroth-row-title">"Connect an existing wallet"</div>
+                            <div class="zeroth-row-meta" id="zeroth-wallet-status" role="status" aria-live="polite">"MetaMask, Coinbase Wallet, Rabby"</div>
+                        </div>
+                        <button
+                            class="zeroth-action"
+                            id="zeroth-wallet-login"
+                            type="button"
+                            data-client-id=config.client_id.clone()
+                            data-return-to=login_return_to.clone()
+                            data-challenge-url=wallet_challenge_action
+                            data-verify-url=wallet_verify_action
+                        >
+                            "Connect wallet"
+                        </button>
+                    </div>
+                </div>
+                <div class="zeroth-auth-group">
+                    <div class="zeroth-divider">"Email and password"</div>
+                    <form class="zeroth-form zeroth-login-form" method="post" action=password_login_action data-zeroth-local-auth="password-login">
+                        <input type="hidden" name="clientId" value=config.client_id.clone() />
+                        <input type="hidden" name="returnTo" value=login_return_to.clone() />
+                        <div class="zeroth-field">
+                            <label for="zeroth-login-email">"Email"</label>
+                            <input id="zeroth-login-email" name="email" type="email" autocomplete="username webauthn" required=true />
+                        </div>
+                        <div class="zeroth-login-actions">
+                            <div class="zeroth-field">
+                                <label for="zeroth-login-password">"Password"</label>
+                                <div class="zeroth-password-input-row">
+                                    <input id="zeroth-login-password" name="password" type="password" autocomplete="current-password" required=true />
+                                    <button class="zeroth-action" type="button" data-zeroth-toggle-password="zeroth-login-password" aria-label="Show password">"Show"</button>
+                                </div>
+                            </div>
+                            <button class="zeroth-action zeroth-primary" type="submit">"Sign in"</button>
+                        </div>
+                    </form>
+                </div>
+            </details>
         }
     });
 
     view! {
         <div class=shell_class>
+            <a class="zeroth-skip-link" href="#zeroth-main">"Skip to main content"</a>
             <aside class="zeroth-sidebar">
                 <div class="zeroth-brand">
                     <span class="zeroth-mark">"Z"</span>
@@ -2447,17 +2704,23 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                     <div class="zeroth-nav-section">"Account"</div>
                     <a href="#profile" aria-current="page">"Profile"</a>
                     <a href="#security">"Sign-in methods"</a>
+                    <a href="#passkeys">"Passkeys"</a>
+                    <a href="#password">"Password"</a>
+                    <a href="#identities">"Identities"</a>
                     <a href="#sessions">"Sessions"</a>
                     <a href="#applications">"Applications"</a>
-                    <div class="zeroth-nav-section">"Manage"</div>
-                    <a href=admin_url.clone()>"Admin"</a>
+                    <a href="#danger">"Delete account"</a>
+                    {show_admin_link.then(|| view! {
+                        <div class="zeroth-nav-section">"Manage"</div>
+                        <a href=admin_url.clone()>"Admin"</a>
+                    })}
                 </nav>
                 <div class="zeroth-sidebar-footer">
                     {config.issuer_base_url.clone()}
                 </div>
             </aside>
 
-            <main class="zeroth-main">
+            <main id="zeroth-main" class="zeroth-main">
                 <header class="zeroth-topbar">
                     <div>
                         <h1 class="zeroth-title">{product_name}</h1>
@@ -2474,11 +2737,13 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                             data-login-url=login_url.clone()
                             data-logout-url=logout_action.clone()
                             data-csrf-token=csrf_token.clone()
-                            data-signed-out-url=login_url
-                            data-show-admin="true"
+                            data-signed-out-url=login_url.clone()
+                            data-show-admin=show_admin_attr
                         ></div>
                     </div>
                 </header>
+
+                <div id="zeroth-account-alert" class="zeroth-account-alert" role="alert" aria-live="assertive" hidden=true data-login-url=login_url.clone()></div>
 
                 {login_intro}
 
@@ -2506,66 +2771,96 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
 
                                 {magic_link_section}
                                 <div class=provider_list_class>{provider_rows}</div>
-
-                                {config.allow_local_login.then(|| view! {
-                                <details class="zeroth-more-options">
-                                    <summary>"More options"</summary>
-                                    {passkey_section}
-                                    <div class=credential_auth_class>
-                                        <div class="zeroth-divider">"Wallet"</div>
-                                        <div class="zeroth-login-actions">
-                                            <div>
-                                                <div class="zeroth-row-title">"Connect an existing wallet"</div>
-                                                <div class="zeroth-row-meta" id="zeroth-wallet-status" role="status" aria-live="polite">"MetaMask, Coinbase Wallet, Rabby"</div>
-                                            </div>
-                                            <button
-                                                class="zeroth-action"
-                                                id="zeroth-wallet-login"
-                                                type="button"
-                                                data-client-id=config.client_id.clone()
-                                                data-return-to=login_return_to.clone()
-                                                data-challenge-url=wallet_challenge_action
-                                                data-verify-url=wallet_verify_action
-                                            >
-                                                "Connect wallet"
-                                            </button>
-                                        </div>
-                                    </div>
-                                    <div class=credential_auth_class>
-                                        <div class="zeroth-divider">"Email and password"</div>
-                                        <form class="zeroth-form zeroth-login-form" method="post" action=password_login_action data-zeroth-local-auth="password-login">
-                                            <input type="hidden" name="clientId" value=config.client_id.clone() />
-                                            <input type="hidden" name="returnTo" value=login_return_to.clone() />
-                                            <div class="zeroth-field">
-                                                <label for="zeroth-login-email">"Email"</label>
-                                                <input id="zeroth-login-email" name="email" type="email" autocomplete="username webauthn" />
-                                            </div>
-                                            <div class="zeroth-login-actions">
-                                                <div class="zeroth-field">
-                                                    <label for="zeroth-login-password">"Password"</label>
-                                                    <input id="zeroth-login-password" name="password" type="password" autocomplete="current-password" />
-                                                </div>
-                                                <div class="zeroth-field zeroth-password-confirm-field" style="display:none">
-                                                    <label for="zeroth-login-confirm-password">"Confirm password"</label>
-                                                    <input id="zeroth-login-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" />
-                                                </div>
-                                                <button class="zeroth-action zeroth-primary" type="submit">"Sign in"</button>
-                                            </div>
-                                        </form>
-                                    </div>
-                                </details>
-                                })}
-
+                                {more_options_section}
                             </div>
                         </section>
+
+                        {signed_in.then(|| view! {
+                            <section id="passkeys" class="zeroth-panel">
+                                <div class="zeroth-panel-header">
+                                    <h2 class="zeroth-panel-title">"Passkeys"</h2>
+                                    <span class="zeroth-status">{passkey_count_label}</span>
+                                </div>
+                                <div class="zeroth-panel-body zeroth-stack">
+                                    <div class="zeroth-row-list">
+                                        {has_passkeys.then_some(passkey_rows)}
+                                        {(!has_passkeys).then(|| view! {
+                                            <p class="zeroth-row-meta zeroth-empty">"No passkeys registered yet. Add one below for passwordless sign-in."</p>
+                                        })}
+                                    </div>
+                                    <form class="zeroth-form zeroth-passkey-register-form" id="zeroth-account-passkey-register-form">
+                                        <input type="hidden" name="clientId" value=config.client_id.clone() />
+                                        <input type="hidden" name="returnTo" value=login_return_to.clone() />
+                                        <input type="hidden" name="_csrf" value=csrf_token.clone() />
+                                        <div class="zeroth-login-actions">
+                                            <div class="zeroth-field">
+                                                <label for="zeroth-account-passkey-label">"New passkey name"</label>
+                                                <input id="zeroth-account-passkey-label" name="label" type="text" autocomplete="off" placeholder="e.g. MacBook Touch ID" />
+                                            </div>
+                                            <button class="zeroth-action zeroth-primary" type="submit">"Add passkey"</button>
+                                        </div>
+                                        <div class="zeroth-row-meta" id="zeroth-account-passkey-status" role="status" aria-live="polite">"Ready"</div>
+                                    </form>
+                                </div>
+                            </section>
+
+                            <section id="password" class="zeroth-panel">
+                                <div class="zeroth-panel-header">
+                                    <h2 class="zeroth-panel-title">"Password"</h2>
+                                    <span class="zeroth-status">{password_status_label}</span>
+                                </div>
+                                <div class="zeroth-panel-body">
+                                    <form id="zeroth-password-change-form" class="zeroth-form" method="post" action=password_change_action>
+                                        <input type="hidden" name="_csrf" value=csrf_token.clone() />
+                                        {has_password.then(|| view! {
+                                            <div class="zeroth-field">
+                                                <label for="zeroth-current-password">"Current password"</label>
+                                                <div class="zeroth-password-input-row">
+                                                    <input id="zeroth-current-password" name="currentPassword" type="password" autocomplete="current-password" required=true />
+                                                    <button class="zeroth-action" type="button" data-zeroth-toggle-password="zeroth-current-password" aria-label="Show current password">"Show"</button>
+                                                </div>
+                                            </div>
+                                        })}
+                                        <div class="zeroth-field">
+                                            <label for="zeroth-new-password">"New password"</label>
+                                            <div class="zeroth-password-input-row">
+                                                <input id="zeroth-new-password" name="newPassword" type="password" autocomplete="new-password" minlength="15" required=true />
+                                                <button class="zeroth-action" type="button" data-zeroth-toggle-password="zeroth-new-password" aria-label="Show new password">"Show"</button>
+                                            </div>
+                                            <small class="zeroth-row-meta">"Use at least 15 characters. Saving a new password signs out all other active sessions."</small>
+                                        </div>
+                                        <div class="zeroth-field">
+                                            <label for="zeroth-confirm-new-password">"Confirm new password"</label>
+                                            <input id="zeroth-confirm-new-password" name="confirmNewPassword" type="password" autocomplete="new-password" minlength="15" required=true />
+                                        </div>
+                                        <div class="zeroth-form-actions">
+                                            <button class="zeroth-action zeroth-primary" type="submit">{password_submit_label}</button>
+                                        </div>
+                                    </form>
+                                </div>
+                            </section>
+                        })}
 
                         <section id="sessions" class=account_panel_class>
                             <div class="zeroth-panel-header">
                                 <h2 class="zeroth-panel-title">"Sessions"</h2>
-                                <span class="zeroth-status">{profile_subject.clone()}</span>
+                                <div class="zeroth-status-row">
+                                    {has_other_sessions.then(|| view! {
+                                        <form class="zeroth-inline-form" method="post" action=sessions_others_action data-zeroth-method="DELETE">
+                                            <input type="hidden" name="_csrf" value=csrf_token.clone() />
+                                            <button class="zeroth-action zeroth-danger" type="submit">"Sign out other sessions"</button>
+                                        </form>
+                                    })}
+                                    <span class="zeroth-status">{profile_subject.clone()}</span>
+                                </div>
                             </div>
                             <div class="zeroth-panel-body">
-                                <div class="zeroth-row-list">{session_rows}</div>
+                                <div class="zeroth-row-list">
+                                    {has_sessions.then_some(session_rows)}
+                                    {(!has_sessions).then(|| view! {
+                                        <p class="zeroth-row-meta zeroth-empty">"No active sessions."</p>
+                                    })}
+                                </div>
                             </div>
                         </section>
                     </div>
@@ -2616,7 +2911,12 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                                 <span class="zeroth-status">"Linked providers"</span>
                             </div>
                             <div class="zeroth-panel-body">
-                                <div class="zeroth-row-list">{identity_rows}</div>
+                                <div class="zeroth-row-list">
+                                    {has_identities.then_some(identity_rows)}
+                                    {(!has_identities).then(|| view! {
+                                        <p class="zeroth-row-meta zeroth-empty">"No linked identities found."</p>
+                                    })}
+                                </div>
                             </div>
                         </section>
 
@@ -2625,21 +2925,61 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                                 <h2 class="zeroth-panel-title">"Applications"</h2>
                                 <span class="zeroth-status">"OIDC"</span>
                             </div>
-                            <table class="zeroth-table">
-                                <thead>
-                                    <tr>
-                                        <th>"Client"</th>
-                                        <th>"Type"</th>
-                                        <th>"Redirect URIs"</th>
-                                        <th>"Origins"</th>
-                                        <th>"Email domains"</th>
-                                    </tr>
-                                </thead>
-                                <tbody>{application_rows}</tbody>
-                            </table>
+                            <div class="zeroth-table-scroll">
+                                <table class="zeroth-table">
+                                    <thead>
+                                        <tr>
+                                            <th>"Client"</th>
+                                            <th>"Type"</th>
+                                            <th>"Redirect URIs"</th>
+                                            <th>"Origins"</th>
+                                            <th>"Email domains"</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {has_applications.then_some(application_rows)}
+                                        {(!has_applications).then(|| view! {
+                                            <tr><td colspan="5" class="zeroth-empty">"No applications associated with this session."</td></tr>
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </section>
+
+                        <section id="danger" class=danger_panel_class>
+                            <div class="zeroth-panel-header">
+                                <h2 class="zeroth-panel-title">"Danger zone"</h2>
+                                <span class="zeroth-status zeroth-status-warn">"Permanent"</span>
+                            </div>
+                            <div class="zeroth-panel-body zeroth-stack">
+                                <p class="zeroth-row-meta">"Deleting your account permanently removes your profile, passkeys, linked identities, and active sessions. This cannot be undone."</p>
+                                <div class="zeroth-form-actions">
+                                    <button id="zeroth-delete-account-open" class="zeroth-action zeroth-danger" type="button" disabled=!signed_in>"Delete account"</button>
+                                </div>
+                            </div>
                         </section>
                     </div>
                 </div>
+
+                {signed_in.then(|| view! {
+                    <dialog id="zeroth-delete-account-dialog" class="zeroth-dialog" aria-labelledby="zeroth-delete-account-title">
+                        <div class="zeroth-panel-header">
+                            <h2 id="zeroth-delete-account-title" class="zeroth-panel-title">"Confirm account deletion"</h2>
+                        </div>
+                        <form id="zeroth-delete-account-form" class="zeroth-dialog-body" method="post" action=delete_account_action>
+                            <input type="hidden" name="_csrf" value=csrf_token.clone() />
+                            <p class="zeroth-dialog-message">"This permanently deletes your account, passkeys, linked sign-in methods, and active sessions. Type DELETE below to confirm."</p>
+                            <div class="zeroth-field">
+                                <label for="zeroth-delete-account-confirm">"Type DELETE to confirm"</label>
+                                <input id="zeroth-delete-account-confirm" name="confirmation" type="text" autocomplete="off" required=true />
+                            </div>
+                            <div class="zeroth-form-actions">
+                                <button id="zeroth-delete-account-cancel" class="zeroth-action" type="button">"Cancel"</button>
+                                <button id="zeroth-delete-account-submit" class="zeroth-action zeroth-danger" type="submit">"Permanently delete account"</button>
+                            </div>
+                        </form>
+                    </dialog>
+                })}
             </main>
         </div>
     }
@@ -2697,19 +3037,22 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
     let event_rows = events.into_iter().map(event_admin_row).collect_view();
     let client_rows = clients.into_iter().map(client_admin_row).collect_view();
     let tenant_callback_url = format!("{}/oauth2/callback", issuer_base_url.trim_end_matches('/'));
-    let admin_signin_url = admin_login_url.clone();
     let tenant_initial = initial_section == "#tenants";
     let service_clients_initial = initial_section == "#service-clients";
+    let clients_initial = initial_section == "#clients";
     let initial_title = if tenant_initial {
         "Tenants"
     } else if service_clients_initial {
         "Service clients"
+    } else if clients_initial {
+        "Applications"
     } else {
         "Overview"
     };
 
     view! {
         <div class="zeroth-shell zeroth-admin">
+            <a class="zeroth-skip-link" href="#zeroth-main">"Skip to main content"</a>
             <aside class="zeroth-sidebar">
                 <div class="zeroth-brand">
                     <span class="zeroth-mark">"Z"</span>
@@ -2720,12 +3063,12 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                 </div>
                 <nav class="zeroth-nav" aria-label="Management sections" data-zeroth-section-nav="true" data-zeroth-tabs="true" data-zeroth-default-section=initial_section>
                     <div class="zeroth-nav-section">"Workspace"</div>
-                    <a href="#overview" aria-current=(!tenant_initial && !service_clients_initial).then_some("page")>"Overview"</a>
+                    <a href="#overview" aria-current=(!tenant_initial && !service_clients_initial && !clients_initial).then_some("page")>"Overview"</a>
                     <div class="zeroth-nav-section">"User Management"</div>
                     <a href="#users">"Users"</a>
                     <a href="#tenants" aria-current=tenant_initial.then_some("page")>"Tenants"</a>
                     <div class="zeroth-nav-section">"Applications"</div>
-                    <a href="#clients">"Applications"</a>
+                    <a href="#clients" aria-current=clients_initial.then_some("page")>"Applications"</a>
                     <a href="#service-clients" aria-current=service_clients_initial.then_some("page")>"Service clients"</a>
                     <div class="zeroth-nav-section">"Authentication"</div>
                     <a href="#providers">"Connections"</a>
@@ -2733,7 +3076,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                     <div class="zeroth-nav-section">"Monitoring"</div>
                     <a href="#events">"Audit history"</a>
                     <a href="#database">"System"</a>
-                    <div class="zeroth-nav-section">"Tenant"</div>
+                    <div class="zeroth-nav-section">"Account"</div>
                     <a href="/account">"My account"</a>
                 </nav>
                 <div class="zeroth-sidebar-footer">
@@ -2741,7 +3084,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                 </div>
             </aside>
 
-            <main class="zeroth-main">
+            <main id="zeroth-main" class="zeroth-main">
                 <header class="zeroth-topbar">
                     <div>
                         <h1 class="zeroth-title" id="zeroth-page-title">{initial_title}</h1>
@@ -2770,27 +3113,27 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                 <section id="overview" class="zeroth-overview-grid" aria-label="Overview">
                     <div class="zeroth-metric">
                         <div class="zeroth-metric-label">"Users"</div>
-                        <div class="zeroth-metric-value">{user_count}</div>
+                        <div class="zeroth-metric-value" id="zeroth-metric-users">{user_count}</div>
                         <div class="zeroth-metric-meta">"Recently loaded deployment accounts"</div>
                     </div>
                     <div class="zeroth-metric">
                         <div class="zeroth-metric-label">"Applications"</div>
-                        <div class="zeroth-metric-value">{client_count}</div>
+                        <div class="zeroth-metric-value" id="zeroth-metric-clients">{client_count}</div>
                         <div class="zeroth-metric-meta">"Registered OIDC clients"</div>
                     </div>
                     <div class="zeroth-metric">
                         <div class="zeroth-metric-label">"Connections"</div>
-                        <div class="zeroth-metric-value">{ready_provider_count}</div>
+                        <div class="zeroth-metric-value" id="zeroth-metric-providers">{ready_provider_count}</div>
                         <div class="zeroth-metric-meta">"Configured deployment providers"</div>
                     </div>
                     <div class="zeroth-metric">
                         <div class="zeroth-metric-label">"Login methods"</div>
-                        <div class="zeroth-metric-value">{login_method_count}</div>
+                        <div class="zeroth-metric-value" id="zeroth-metric-local-auth">{login_method_count}</div>
                         <div class="zeroth-metric-meta">"Enabled local methods"</div>
                     </div>
                     <div class="zeroth-metric">
                         <div class="zeroth-metric-label">"Events"</div>
-                        <div class="zeroth-metric-value">{event_count}</div>
+                        <div class="zeroth-metric-value" id="zeroth-metric-events">{event_count}</div>
                         <div class="zeroth-metric-meta">"Recent audit entries"</div>
                     </div>
                     <div class="zeroth-metric">
@@ -2809,14 +3152,13 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                             </div>
                             <div class="zeroth-panel-body">
                                 <p class="zeroth-help">"Use your administrator session to manage this deployment."</p>
-                                <a class="zeroth-action" href=admin_signin_url>"Sign in as administrator"</a>
+                                <a class="zeroth-action" href=admin_login_url>"Sign in as administrator"</a>
                                 <details class="zeroth-advanced"><summary>"Operator recovery: bootstrap token"</summary>
                                 <form class="zeroth-toolbar" id="zeroth-admin-token-form">
                                     <div class="zeroth-field">
                                         <label for="zeroth-admin-token">"Bootstrap token"</label>
                                         <input id="zeroth-admin-token" name="token" type="password" autocomplete="off" />
                                     </div>
-                                    <a class="zeroth-action" href=admin_login_url>"Sign in"</a>
                                     <button class="zeroth-action zeroth-primary" type="submit">"Connect"</button>
                                     <button class="zeroth-action" id="zeroth-admin-clear" type="button">"Clear"</button>
                                 </form></details>
@@ -2856,10 +3198,11 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                 <div class="zeroth-status-row">
                                     <span class="zeroth-status" id="zeroth-db-status">"Unknown"</span>
                                     <span class="zeroth-status" id="zeroth-db-client-count">"0 clients"</span>
+                                    <button class="zeroth-action zeroth-primary" id="zeroth-db-ensure" type="button" hidden=true>"Apply migrations"</button>
                                     <button class="zeroth-action" id="zeroth-db-refresh" type="button">"Refresh"</button>
                                 </div>
                             </div>
-                            <table class="zeroth-table">
+                            <div class="zeroth-table-scroll"><table class="zeroth-table">
                                 <thead>
                                     <tr>
                                         <th>"Item"</th>
@@ -2868,7 +3211,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                     </tr>
                                 </thead>
                                 <tbody id="zeroth-db-status-rows"></tbody>
-                            </table>
+                            </table></div>
                         </section>
 
                         <section id="providers" class="zeroth-panel">
@@ -2876,7 +3219,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                 <div><h2 class="zeroth-panel-title">"Providers"</h2><p class="zeroth-section-description">"Deployment connection configuration. Configuration presence does not prove a successful sign-in. Manage tenant corporate connections in Tenants."</p></div>
                                 <button class="zeroth-action" id="zeroth-providers-refresh" type="button">"Refresh"</button>
                             </div>
-                            <table class="zeroth-table">
+                            <div class="zeroth-table-scroll"><table class="zeroth-table">
                                 <thead>
                                     <tr>
                                         <th>"Provider"</th>
@@ -2889,7 +3232,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                     </tr>
                                 </thead>
                                 <tbody id="zeroth-provider-rows">{provider_rows}</tbody>
-                            </table>
+                            </table></div>
                         </section>
 
                         <section id="local-auth" class="zeroth-panel">
@@ -2897,7 +3240,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                 <h2 class="zeroth-panel-title">"Login methods"</h2>
                                 <button class="zeroth-action" id="zeroth-local-auth-refresh" type="button">"Refresh"</button>
                             </div>
-                            <table class="zeroth-table">
+                            <div class="zeroth-table-scroll"><table class="zeroth-table">
                                 <thead>
                                     <tr>
                                         <th>"Method"</th>
@@ -2909,7 +3252,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                     </tr>
                                 </thead>
                                 <tbody id="zeroth-local-auth-rows">{local_auth_rows}</tbody>
-                            </table>
+                            </table></div>
                         </section>
 
                         <section id="users" class="zeroth-panel">
@@ -2997,7 +3340,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                     <button class="zeroth-action" id="zeroth-clients-refresh" type="button">"Refresh"</button>
                                 </div>
                             </div>
-                            <table class="zeroth-table">
+                            <div class="zeroth-table-scroll"><table class="zeroth-table">
                                 <thead>
                                     <tr>
                                         <th>"Client"</th>
@@ -3014,7 +3357,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                     </tr>
                                 </thead>
                                 <tbody id="zeroth-client-rows">{client_rows}</tbody>
-                            </table>
+                            </table></div>
                         </section>
                     </div>
 
@@ -3095,6 +3438,20 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                                     <div class="zeroth-field">
                                         <label for="zeroth-client-secret">"Client secret"</label>
                                         <input id="zeroth-client-secret" name="clientSecret" type="password" autocomplete="new-password" />
+                                        <small id="zeroth-client-previous-secret-note">"Leave blank to keep the current secret."</small>
+                                    </div>
+                                    <div class="zeroth-field">
+                                        <label for="zeroth-client-secret-grace">"Secret rotation overlap"</label>
+                                        <select id="zeroth-client-secret-grace" name="rotateSecretGraceSeconds">
+                                            <option value="0">"Replace immediately (no overlap)"</option>
+                                            <option value="3600">"Keep previous secret for 1 hour"</option>
+                                            <option value="86400">"Keep previous secret for 24 hours"</option>
+                                            <option value="604800">"Keep previous secret for 7 days"</option>
+                                        </select>
+                                    </div>
+                                    <div class="zeroth-field zeroth-checkbox-field">
+                                        <input id="zeroth-client-clear-previous-secret" name="clearPreviousSecret" type="checkbox" />
+                                        <label for="zeroth-client-clear-previous-secret">"Revoke previous rotated secret now"</label>
                                     </div>
                                     <div class="zeroth-field zeroth-checkbox-field">
                                         <input id="zeroth-client-disabled" name="disabled" type="checkbox" />
@@ -3111,6 +3468,22 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                     </aside>
                 </div>
                 <dialog id="zeroth-user-detail" class="zeroth-dialog" aria-labelledby="zeroth-user-detail-title"><div class="zeroth-panel-header"><h2 class="zeroth-panel-title" id="zeroth-user-detail-title">"User details"</h2><form method="dialog"><button class="zeroth-action" type="submit" autofocus=true>"Close"</button></form></div><div class="zeroth-panel-body" id="zeroth-user-detail-body"></div></dialog>
+                <dialog id="zeroth-confirm-dialog" class="zeroth-dialog" aria-labelledby="zeroth-confirm-dialog-title">
+                    <div class="zeroth-panel-header">
+                        <h2 class="zeroth-panel-title" id="zeroth-confirm-dialog-title">"Confirm action"</h2>
+                    </div>
+                    <form id="zeroth-confirm-dialog-form" class="zeroth-dialog-body" method="dialog">
+                        <p class="zeroth-dialog-message" id="zeroth-confirm-dialog-message"></p>
+                        <div class="zeroth-field" id="zeroth-confirm-dialog-input-wrap" hidden=true>
+                            <label for="zeroth-confirm-dialog-input" id="zeroth-confirm-dialog-input-label">"Value"</label>
+                            <input id="zeroth-confirm-dialog-input" type="text" autocomplete="off" />
+                        </div>
+                        <div class="zeroth-form-actions">
+                            <button class="zeroth-action" id="zeroth-confirm-dialog-cancel" type="button">"Cancel"</button>
+                            <button class="zeroth-action zeroth-primary" id="zeroth-confirm-dialog-ok" type="submit">"Confirm"</button>
+                        </div>
+                    </form>
+                </dialog>
             </main>
         </div>
     }
@@ -3223,7 +3596,11 @@ fn session_row(
     let client = session.client_id.unwrap_or_else(|| "Browser".to_owned());
     let status = if session.current { "Current" } else { "Active" };
     let created_at = session.created_at.unwrap_or_else(|| "-".to_owned());
+    let created_at_attr = created_at.clone();
     let expires_at = session.expires_at.unwrap_or_else(|| "-".to_owned());
+    let expires_at_attr = expires_at.clone();
+    let last_used_at = session.last_used_at;
+    let user_agent = session.user_agent;
     let (action, method, label) = if session.current {
         (logout_action.to_owned(), "POST", "Sign out")
     } else {
@@ -3247,13 +3624,98 @@ fn session_row(
             <span class="zeroth-provider-badge">"S"</span>
             <div>
                 <div class="zeroth-row-title">{client}</div>
-                <div class="zeroth-row-meta">{session.id}</div>
-                <div class="zeroth-row-meta">{created_at} " to " {expires_at} " · " {status}</div>
+                <div class="zeroth-row-meta zeroth-code">{session.id}</div>
+                <div class="zeroth-row-meta">
+                    <time data-zeroth-time=created_at_attr>{created_at}</time>
+                    " to "
+                    <time data-zeroth-time=expires_at_attr>{expires_at}</time>
+                    " · "
+                    {status}
+                    {last_used_at.map(|last_used| {
+                        let attr = last_used.clone();
+                        view! {
+                            " · Last active "
+                            <time data-zeroth-time=attr>{last_used}</time>
+                        }
+                    })}
+                </div>
+                {user_agent.map(|ua| view! {
+                    <div class="zeroth-row-meta">{ua}</div>
+                })}
             </div>
             <form method="post" action=action data-zeroth-method=method>
                 <input type="hidden" name="_csrf" value=csrf_token.to_owned() />
                 <button class="zeroth-action" type="submit">{label}</button>
             </form>
+        </div>
+    }
+}
+
+fn passkey_row(passkeys_action: &str, csrf_token: &str, passkey: PasskeyUi) -> impl IntoView {
+    let display_label = passkey
+        .label
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "Unnamed passkey".to_owned());
+    let input_value = passkey.label.unwrap_or_default();
+    let backup_summary = if passkey.backup_state {
+        "Synced passkey"
+    } else if passkey.backup_eligible {
+        "Sync-eligible passkey"
+    } else {
+        "Device-bound passkey"
+    };
+    let transports = if passkey.transports.is_empty() {
+        None
+    } else {
+        Some(passkey.transports.join(", "))
+    };
+    let created_at = passkey.created_at;
+    let last_used_at = passkey.last_used_at;
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("credential_id", &passkey.credential_id)
+        .finish();
+    let separator = if passkeys_action.contains('?') { '&' } else { '?' };
+    let delete_action = format!("{passkeys_action}{separator}{query}");
+    let rename_action = passkeys_action.to_owned();
+    let credential_id = passkey.credential_id;
+
+    view! {
+        <div class="zeroth-row">
+            <span class="zeroth-provider-badge">"P"</span>
+            <div>
+                <div class="zeroth-row-title">{display_label}</div>
+                <div class="zeroth-row-meta">
+                    {backup_summary}
+                    {transports.map(|t| format!(" · {t}"))}
+                    {created_at.map(|ts| {
+                        let attr = ts.clone();
+                        view! {
+                            " · Added "
+                            <time data-zeroth-time=attr>{ts}</time>
+                        }
+                    })}
+                    {last_used_at.map(|ts| {
+                        let attr = ts.clone();
+                        view! {
+                            " · Used "
+                            <time data-zeroth-time=attr>{ts}</time>
+                        }
+                    })}
+                </div>
+            </div>
+            <div class="zeroth-passkey-actions">
+                <form class="zeroth-passkey-rename" method="post" action=rename_action data-zeroth-passkey-rename="true">
+                    <input type="hidden" name="_csrf" value=csrf_token.to_owned() />
+                    <input type="hidden" name="credentialId" value=credential_id />
+                    <input name="label" type="text" value=input_value aria-label="Passkey name" placeholder="Passkey name" />
+                    <button class="zeroth-action" type="submit">"Rename"</button>
+                </form>
+                <form class="zeroth-inline-form" method="post" action=delete_action data-zeroth-method="DELETE">
+                    <input type="hidden" name="_csrf" value=csrf_token.to_owned() />
+                    <button class="zeroth-action zeroth-danger" type="submit">"Delete"</button>
+                </form>
+            </div>
         </div>
     }
 }
@@ -3611,13 +4073,17 @@ fn client_admin_row(client: ClientAdminUi) -> impl IntoView {
     } else {
         "zeroth-status zeroth-status-ok"
     };
-    let secret = if client.confidential && client.has_secret {
+    let secret = if client.confidential && client.has_secret && client.has_previous_secret {
+        "Secret set (rotating)"
+    } else if client.confidential && client.has_secret {
         "Secret set"
     } else if client.confidential {
         "No secret"
     } else {
         "-"
     };
+    let has_previous_secret = client.has_previous_secret.to_string();
+    let previous_secret_expires_at = client.previous_secret_expires_at.clone().unwrap_or_default();
     let redirects = join_or_dash(client.redirect_uris.clone());
     let origins = join_or_dash(client.allowed_origins.clone());
     let email_domains = join_or_dash(client.allowed_email_domains.clone());
@@ -3675,6 +4141,8 @@ fn client_admin_row(client: ClientAdminUi) -> impl IntoView {
             data-client-visible-login-methods=visible_login_method_lines
             data-client-issuer-token-audience=issuer_token_audience
             data-client-issuer-token-ttl-seconds=issuer_token_ttl_seconds
+            data-client-has-previous-secret=has_previous_secret
+            data-client-previous-secret-expires-at=previous_secret_expires_at
         >
             <td>
                 <div class="zeroth-row-title">{client_name}</div>
@@ -3863,7 +4331,8 @@ fn normalized_hex_color(value: &str) -> Option<String> {
     Some(format!("#{hex}"))
 }
 
-const ZEROTH_UI_SCRIPT: &str = r#"
+/// Client-side script for the default Zeroth login and account surfaces.
+pub const ZEROTH_UI_SCRIPT: &str = r#"
 const zerothPasskeyRegisterOptionsEndpoint = "/passkeys/register/options";
 const zerothPasskeyRegisterVerifyEndpoint = "/passkeys/register/verify";
 const zerothPasskeyAuthenticateOptionsEndpoint = "/passkeys/authenticate/options";
@@ -3871,6 +4340,76 @@ const zerothPasskeyAuthenticateVerifyEndpoint = "/passkeys/authenticate/verify";
 const zerothWalletChallengeEndpoint = "/wallet/challenge";
 const zerothWalletVerifyEndpoint = "/wallet/verify";
 let zerothConditionalPasskeyAbortController = null;
+
+function zerothShowBanner(message, options = {}) {
+  const banner = document.getElementById("zeroth-account-alert");
+  if (!banner) return;
+  if (!message) {
+    banner.replaceChildren();
+    banner.hidden = true;
+    banner.removeAttribute("data-tone");
+    return;
+  }
+  const error = options.error !== false;
+  banner.setAttribute("role", error ? "alert" : "status");
+  banner.setAttribute("aria-live", error ? "assertive" : "polite");
+  banner.dataset.tone = error ? "error" : "ok";
+  banner.replaceChildren();
+  const text = document.createElement("span");
+  text.textContent = message;
+  banner.appendChild(text);
+  if (options.reauth) {
+    const loginBase = banner.dataset.loginUrl || "/login";
+    const reauthUrl = new URL(loginBase, window.location.href);
+    reauthUrl.searchParams.set("prompt", "login");
+    reauthUrl.searchParams.set("return_to", window.location.href);
+    const link = document.createElement("a");
+    link.className = "zeroth-action zeroth-primary";
+    link.href = reauthUrl.toString();
+    link.textContent = "Re-authenticate";
+    banner.appendChild(link);
+  }
+  banner.hidden = false;
+  banner.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+function zerothApiError(body, fallback) {
+  const err = new Error(zerothErrorMessage(body, fallback));
+  err.code = body && typeof body === "object" ? body.error || "" : "";
+  return err;
+}
+
+function zerothFormatTimes() {
+  for (const el of document.querySelectorAll("time[data-zeroth-time]")) {
+    const raw = (el.getAttribute("data-zeroth-time") || "").trim();
+    if (!raw || raw === "-") continue;
+    const numeric = Number(raw);
+    const date = /^\d+$/.test(raw) && Number.isFinite(numeric)
+      ? new Date(numeric * 1000)
+      : new Date(raw);
+    if (!Number.isNaN(date.getTime())) {
+      el.setAttribute("datetime", date.toISOString());
+      el.textContent = date.toLocaleString();
+    }
+  }
+}
+
+function zerothSetBusy(button, busy, busyLabel) {
+  if (!(button instanceof HTMLButtonElement)) return;
+  if (busy) {
+    if (!button.dataset.zerothLabel) button.dataset.zerothLabel = button.textContent || "";
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    if (busyLabel) button.textContent = busyLabel;
+  } else {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    if (button.dataset.zerothLabel) {
+      button.textContent = button.dataset.zerothLabel;
+      delete button.dataset.zerothLabel;
+    }
+  }
+}
 
 function zerothSetPasskeyStatus(value, error = false) {
   const status = document.getElementById("zeroth-account-passkey-status");
@@ -3996,7 +4535,7 @@ async function zerothPasskeyApi(path, payload) {
     body = await response.json();
   } catch (_) {}
   if (!response.ok) {
-    throw new Error(zerothErrorMessage(body, `HTTP ${response.status}`));
+    throw zerothApiError(body, `HTTP ${response.status}`);
   }
   return body;
 }
@@ -4016,7 +4555,7 @@ async function zerothWalletApi(path, payload) {
     body = await response.json();
   } catch (_) {}
   if (!response.ok) {
-    throw new Error(zerothErrorMessage(body, `HTTP ${response.status}`));
+    throw zerothApiError(body, `HTTP ${response.status}`);
   }
   return body;
 }
@@ -4053,7 +4592,7 @@ async function zerothRegisterPasskey(form) {
   };
   const label = String(data.get("label") || "").trim();
   if (label) payload.label = label;
-  zerothSetPasskeyStatus("Registering");
+  zerothSetPasskeyStatus("Registering…");
   const options = await zerothPasskeyApi(zerothPasskeyRegisterOptionsEndpoint, payload);
   const credential = await navigator.credentials.create({
     publicKey: zerothCreationOptionsFromServer(options)
@@ -4079,7 +4618,7 @@ async function zerothSignInWithPasskey(button) {
     clientId: String(button.dataset.clientId || "").trim(),
     returnTo: String(button.dataset.returnTo || "").trim()
   };
-  zerothSetPasskeyStatus("Signing in");
+  zerothSetPasskeyStatus("Signing in…");
   const options = await zerothPasskeyApi(zerothPasskeyAuthenticateOptionsEndpoint, payload);
   const credential = await navigator.credentials.get({
     publicKey: zerothRequestOptionsFromServer(options)
@@ -4114,7 +4653,7 @@ async function zerothStartConditionalPasskeySignIn() {
       signal: controller.signal
     });
     if (!credential || controller.signal.aborted) return;
-    zerothSetPasskeyStatus("Signing in");
+    zerothSetPasskeyStatus("Signing in…");
     const result = await zerothPasskeyApi(
       zerothPasskeyAuthenticateVerifyEndpoint,
       zerothAuthenticationCredentialPayload(credential)
@@ -4123,8 +4662,6 @@ async function zerothStartConditionalPasskeySignIn() {
     window.location.assign((result && result.returnTo) || payload.returnTo || "/");
   } catch (error) {
     if (controller.signal.aborted || (error && error.name === "AbortError")) return;
-    // Conditional mediation is ambient autofill UI. A dismissal or an
-    // unavailable credential should leave the ordinary login choices alone.
     if (error && error.name === "NotAllowedError") return;
     zerothSetPasskeyStatus("Passkey autofill unavailable", true);
   } finally {
@@ -4139,7 +4676,7 @@ async function zerothSignInWithWallet(button) {
   if (!provider) {
     throw new Error("No Ethereum wallet found");
   }
-  zerothSetWalletStatus("Connecting");
+  zerothSetWalletStatus("Connecting…");
   const accounts = await provider.request({ method: "eth_requestAccounts" });
   const address = String(Array.isArray(accounts) && accounts[0] ? accounts[0] : "").trim();
   if (!address) {
@@ -4155,7 +4692,7 @@ async function zerothSignInWithWallet(button) {
     clientId: String(button.dataset.clientId || "").trim(),
     returnTo: String(button.dataset.returnTo || "").trim()
   };
-  zerothSetWalletStatus("Preparing");
+  zerothSetWalletStatus("Preparing…");
   const challenge = await zerothWalletApi(
     button.dataset.challengeUrl || zerothWalletChallengeEndpoint,
     payload
@@ -4168,7 +4705,7 @@ async function zerothSignInWithWallet(button) {
   if (!signature) {
     throw new Error("Wallet signature was cancelled");
   }
-  zerothSetWalletStatus("Verifying");
+  zerothSetWalletStatus("Verifying…");
   const result = await zerothWalletApi(
     button.dataset.verifyUrl || zerothWalletVerifyEndpoint,
     {
@@ -4197,6 +4734,13 @@ function zerothSubmitAction(form, submitter) {
 
 let zerothMagicLinkPollTimer = null;
 
+function zerothMagicLinkShowExpired() {
+  const text = document.getElementById("zeroth-magic-link-waiting-text");
+  if (text) {
+    text.textContent = "This sign-in link has expired or was already used. Request a new email link below.";
+  }
+}
+
 function zerothMagicLinkStartPolling(returnTo, pollToken) {
   zerothMagicLinkStopPolling();
   const poll = async () => {
@@ -4212,6 +4756,7 @@ function zerothMagicLinkStartPolling(returnTo, pollToken) {
         });
         if (resp.status === 409) {
           zerothMagicLinkStopPolling();
+          zerothMagicLinkShowExpired();
           return;
         }
         if (resp.ok) {
@@ -4223,6 +4768,7 @@ function zerothMagicLinkStartPolling(returnTo, pollToken) {
           }
           if (data && (data.status === "expired" || data.status === "not_found")) {
             zerothMagicLinkStopPolling();
+            zerothMagicLinkShowExpired();
             return;
           }
         }
@@ -4296,12 +4842,56 @@ function zerothBindSectionNav() {
   }
 }
 
-document.addEventListener("DOMContentLoaded", zerothBindSectionNav);
+function zerothBindAccountControls() {
+  zerothBindSectionNav();
+  zerothFormatTimes();
+
+  const magicReset = document.getElementById("zeroth-magic-link-reset");
+  if (magicReset instanceof HTMLButtonElement) {
+    magicReset.addEventListener("click", () => {
+      zerothMagicLinkStopPolling();
+      zerothShowBanner("");
+      const formEl = document.getElementById("zeroth-magic-link-form");
+      const waitEl = document.getElementById("zeroth-magic-link-waiting");
+      const text = document.getElementById("zeroth-magic-link-waiting-text");
+      if (text) text.textContent = "Check your email — click the link to sign in. This page will update automatically.";
+      if (waitEl) waitEl.hidden = true;
+      if (formEl) {
+        formEl.hidden = false;
+        const email = formEl.querySelector("input[type='email']");
+        if (email instanceof HTMLInputElement) email.focus();
+      }
+    });
+  }
+
+  const deleteOpen = document.getElementById("zeroth-delete-account-open");
+  const deleteDialog = document.getElementById("zeroth-delete-account-dialog");
+  const deleteCancel = document.getElementById("zeroth-delete-account-cancel");
+  if (deleteOpen instanceof HTMLButtonElement && deleteDialog instanceof HTMLDialogElement) {
+    deleteOpen.addEventListener("click", () => {
+      const input = document.getElementById("zeroth-delete-account-confirm");
+      if (input instanceof HTMLInputElement) input.value = "";
+      deleteDialog.showModal();
+    });
+    if (deleteCancel instanceof HTMLButtonElement) {
+      deleteCancel.addEventListener("click", () => deleteDialog.close());
+    }
+    deleteDialog.addEventListener("close", () => deleteOpen.focus());
+  }
+}
+
+document.addEventListener("DOMContentLoaded", zerothBindAccountControls);
 
 document.addEventListener("submit", async (event) => {
   const form = event.target;
-  if (form instanceof HTMLFormElement && form.dataset.zerothLocalAuth) {
+  if (!(form instanceof HTMLFormElement)) return;
+  const submitButton = event.submitter instanceof HTMLButtonElement
+    ? event.submitter
+    : form.querySelector("button[type='submit']");
+
+  if (form.dataset.zerothLocalAuth) {
     event.preventDefault();
+    zerothShowBanner("");
     const submitter = event.submitter;
     const mode = submitter instanceof HTMLElement && submitter.dataset.zerothLocalMode
       ? submitter.dataset.zerothLocalMode
@@ -4314,8 +4904,6 @@ document.addEventListener("submit", async (event) => {
     };
     if (mode !== "magic-link") {
       payload.password = String(data.get("password") || "");
-      const confirmPassword = String(data.get("confirmPassword") || "");
-      if (confirmPassword) payload.confirmPassword = confirmPassword;
     }
     const action = zerothSubmitAction(form, submitter);
     const headers = {
@@ -4326,58 +4914,193 @@ document.addEventListener("submit", async (event) => {
     if (csrf) {
       headers["X-Zeroth-CSRF"] = csrf;
     }
-    const response = await fetch(action, {
-      method: "POST",
-      credentials: "include",
-      headers,
-      body: JSON.stringify(payload)
-    });
-    let body = {};
+    zerothSetBusy(submitButton, true, mode === "magic-link" ? "Sending…" : "Signing in…");
     try {
-      body = await response.json();
-    } catch (_) {}
-    if (response.ok && body.returnTo) {
-      window.location.assign(body.returnTo);
-      return;
-    }
-    if (response.ok && body.needConfirm) {
-      const confirmField = form.querySelector(".zeroth-password-confirm-field");
-      if (confirmField) {
-        confirmField.style.display = "";
-        const confirmInput = confirmField.querySelector("input");
-        if (confirmInput) confirmInput.focus();
+      const response = await fetch(action, {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: JSON.stringify(payload)
+      });
+      let body = {};
+      try {
+        body = await response.json();
+      } catch (_) {}
+      if (response.ok && body.returnTo) {
+        window.location.assign(body.returnTo);
+        return;
       }
-      return;
-    }
-    if (response.ok) {
-      if (mode === "magic-link") {
-        const formEl = document.getElementById("zeroth-magic-link-form");
-        const waitEl = document.getElementById("zeroth-magic-link-waiting");
-        if (formEl) formEl.style.display = "none";
-        if (waitEl) waitEl.style.display = "";
-        const returnTo = payload.returnTo || window.location.href;
-        const pollToken = body && body.pollToken;
-        zerothMagicLinkStartPolling(returnTo, pollToken);
+      if (response.ok) {
+        if (mode === "magic-link") {
+          const formEl = document.getElementById("zeroth-magic-link-form");
+          const waitEl = document.getElementById("zeroth-magic-link-waiting");
+          if (formEl) formEl.hidden = true;
+          if (waitEl) waitEl.hidden = false;
+          const returnTo = payload.returnTo || window.location.href;
+          const pollToken = body && body.pollToken;
+          zerothMagicLinkStartPolling(returnTo, pollToken);
+        }
+        return;
       }
-      return;
+      zerothShowBanner(zerothErrorMessage(body, "Sign in failed"), {
+        error: true,
+        reauth: body && body.error === "reauth_required"
+      });
+    } catch (error) {
+      zerothShowBanner(error instanceof Error ? error.message : "Network error during sign in", { error: true });
+    } finally {
+      zerothSetBusy(submitButton, false);
     }
-    window.alert(zerothErrorMessage(body, "Sign in failed"));
     return;
   }
-  if (form instanceof HTMLFormElement && form.id === "zeroth-account-passkey-register-form") {
+
+  if (form.id === "zeroth-account-passkey-register-form") {
     event.preventDefault();
+    zerothShowBanner("");
+    zerothSetBusy(submitButton, true, "Adding…");
     try {
       await zerothRegisterPasskey(form);
     } catch (error) {
       zerothSetPasskeyStatus("Failed", true);
-      window.alert(error instanceof Error ? error.message : "Passkey registration failed");
+      zerothShowBanner(error instanceof Error ? error.message : "Passkey registration failed", {
+        error: true,
+        reauth: error && error.code === "reauth_required"
+      });
+    } finally {
+      zerothSetBusy(submitButton, false);
     }
     return;
   }
-  if (!(form instanceof HTMLFormElement) || !form.dataset.zerothMethod) {
+
+  if (form.dataset.zerothPasskeyRename) {
+    event.preventDefault();
+    zerothShowBanner("");
+    const data = new FormData(form);
+    const payload = {
+      credentialId: String(data.get("credentialId") || "").trim(),
+      label: String(data.get("label") || "").trim() || null
+    };
+    const headers = {
+      "Accept": "application/json",
+      "Content-Type": "application/json"
+    };
+    const csrf = zerothCsrfToken(form);
+    if (csrf) headers["X-Zeroth-CSRF"] = csrf;
+    zerothSetBusy(submitButton, true, "Saving…");
+    try {
+      const response = await fetch(form.action, {
+        method: "PATCH",
+        credentials: "include",
+        headers,
+        body: JSON.stringify(payload)
+      });
+      let body = {};
+      try { body = await response.json(); } catch (_) {}
+      if (response.ok) {
+        window.location.reload();
+        return;
+      }
+      zerothShowBanner(zerothErrorMessage(body, "Could not rename passkey"), {
+        error: true,
+        reauth: body && body.error === "reauth_required"
+      });
+    } catch (error) {
+      zerothShowBanner(error instanceof Error ? error.message : "Network error", { error: true });
+    } finally {
+      zerothSetBusy(submitButton, false);
+    }
+    return;
+  }
+
+  if (form.id === "zeroth-password-change-form") {
+    event.preventDefault();
+    zerothShowBanner("");
+    const data = new FormData(form);
+    const currentPassword = String(data.get("currentPassword") || "");
+    const newPassword = String(data.get("newPassword") || "");
+    const confirmNewPassword = String(data.get("confirmNewPassword") || "");
+    if (newPassword !== confirmNewPassword) {
+      zerothShowBanner("New password and confirmation do not match.", { error: true });
+      return;
+    }
+    const payload = { newPassword };
+    if (currentPassword) payload.currentPassword = currentPassword;
+    const headers = {
+      "Accept": "application/json",
+      "Content-Type": "application/json"
+    };
+    const csrf = zerothCsrfToken(form);
+    if (csrf) headers["X-Zeroth-CSRF"] = csrf;
+    zerothSetBusy(submitButton, true, "Saving…");
+    try {
+      const response = await fetch(form.action, {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: JSON.stringify(payload)
+      });
+      let body = {};
+      try { body = await response.json(); } catch (_) {}
+      if (response.ok) {
+        form.reset();
+        zerothShowBanner("Password updated. Other active sessions were signed out.", { error: false });
+        return;
+      }
+      zerothShowBanner(zerothErrorMessage(body, "Could not update password"), {
+        error: true,
+        reauth: body && body.error === "reauth_required"
+      });
+    } catch (error) {
+      zerothShowBanner(error instanceof Error ? error.message : "Network error", { error: true });
+    } finally {
+      zerothSetBusy(submitButton, false);
+    }
+    return;
+  }
+
+  if (form.id === "zeroth-delete-account-form") {
+    event.preventDefault();
+    zerothShowBanner("");
+    const data = new FormData(form);
+    if (String(data.get("confirmation") || "").trim() !== "DELETE") {
+      zerothShowBanner("Type DELETE in all caps to confirm account deletion.", { error: true });
+      return;
+    }
+    const headers = { "Accept": "application/json" };
+    const csrf = zerothCsrfToken(form);
+    if (csrf) headers["X-Zeroth-CSRF"] = csrf;
+    zerothSetBusy(submitButton, true, "Deleting…");
+    try {
+      const response = await fetch(form.action, {
+        method: "DELETE",
+        credentials: "include",
+        headers
+      });
+      let body = {};
+      try { body = await response.json(); } catch (_) {}
+      if (response.ok) {
+        window.location.assign("/login");
+        return;
+      }
+      const dialog = document.getElementById("zeroth-delete-account-dialog");
+      if (dialog instanceof HTMLDialogElement && dialog.open) dialog.close();
+      zerothShowBanner(zerothErrorMessage(body, "Could not delete account"), {
+        error: true,
+        reauth: body && body.error === "reauth_required"
+      });
+    } catch (error) {
+      zerothShowBanner(error instanceof Error ? error.message : "Network error", { error: true });
+    } finally {
+      zerothSetBusy(submitButton, false);
+    }
+    return;
+  }
+
+  if (!form.dataset.zerothMethod) {
     return;
   }
   event.preventDefault();
+  zerothShowBanner("");
   const method = form.dataset.zerothMethod.toUpperCase();
   const options = {
     method,
@@ -4410,40 +5133,68 @@ document.addEventListener("submit", async (event) => {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(payload);
   }
-  const response = await fetch(form.action, options);
-  if (response.ok) {
-    window.location.reload();
-    return;
-  }
-  let message = "Request failed";
+  zerothSetBusy(submitButton, true, "Working…");
   try {
-    const body = await response.json();
-    message = zerothErrorMessage(body, message);
-  } catch (_) {}
-  window.alert(message);
+    const response = await fetch(form.action, options);
+    if (response.ok) {
+      window.location.reload();
+      return;
+    }
+    let body = {};
+    try {
+      body = await response.json();
+    } catch (_) {}
+    zerothShowBanner(zerothErrorMessage(body, "Request failed"), {
+      error: true,
+      reauth: body && body.error === "reauth_required"
+    });
+  } catch (error) {
+    zerothShowBanner(error instanceof Error ? error.message : "Network error", { error: true });
+  } finally {
+    zerothSetBusy(submitButton, false);
+  }
 });
 
 document.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof Element)) return;
+  const toggleBtn = target.closest("[data-zeroth-toggle-password]");
+  if (toggleBtn instanceof HTMLButtonElement) {
+    const input = document.getElementById(toggleBtn.dataset.zerothTogglePassword || "");
+    if (input instanceof HTMLInputElement) {
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      toggleBtn.textContent = showing ? "Show" : "Hide";
+      toggleBtn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+    }
+    return;
+  }
   const walletButton = document.getElementById("zeroth-wallet-login");
   if (
     walletButton instanceof HTMLButtonElement &&
     (target === walletButton || walletButton.contains(target))
   ) {
     event.preventDefault();
+    zerothShowBanner("");
+    zerothSetBusy(walletButton, true, "Connecting…");
     zerothSignInWithWallet(walletButton).catch((error) => {
       zerothSetWalletStatus("Failed", true);
-      window.alert(error instanceof Error ? error.message : "Wallet sign in failed");
+      zerothShowBanner(error instanceof Error ? error.message : "Wallet sign in failed", { error: true });
+    }).finally(() => {
+      zerothSetBusy(walletButton, false);
     });
     return;
   }
   const button = document.getElementById("zeroth-account-passkey-login");
   if (!(button instanceof HTMLButtonElement) || (target !== button && !button.contains(target))) return;
   event.preventDefault();
+  zerothShowBanner("");
+  zerothSetBusy(button, true, "Signing in…");
   zerothSignInWithPasskey(button).catch((error) => {
     zerothSetPasskeyStatus("Failed", true);
-    window.alert(error instanceof Error ? error.message : "Passkey sign in failed");
+    zerothShowBanner(error instanceof Error ? error.message : "Passkey sign in failed", { error: true });
+  }).finally(() => {
+    zerothSetBusy(button, false);
   });
 });
 
@@ -4456,7 +5207,8 @@ if (document.readyState === "loading") {
 }
 "#;
 
-const ZEROTH_CLIENTS_ADMIN_SCRIPT: &str = include_str!("admin.js");
+/// Client-side script for the Zeroth administration surface.
+pub const ZEROTH_CLIENTS_ADMIN_SCRIPT: &str = include_str!("admin.js");
 
 #[cfg(test)]
 mod tests {
@@ -4787,27 +5539,33 @@ mod tests {
         )));
 
         assert!(document.contains("/favicon.svg"));
+        assert!(document.contains("href=\"/ui.css\""));
         assert!(document.contains("src=\"/profile-menu.js\" defer"));
+        assert!(document.contains("src=\"/ui.js\" defer"));
+        assert!(!document.contains("<script>"));
+        assert!(!document.contains("onclick="));
         assert!(!document.contains("src=\"\""));
-        assert!(document.contains("const payload = {};"));
-        assert!(document.contains("if (displayName) payload.displayName = displayName;"));
-        assert!(document.contains("payload.pictureUrl = null;"));
-        assert!(document.contains("JSON.stringify(payload)"));
-        assert!(document.contains("function zerothSignInWithWallet(button)"));
-        assert!(document.contains("personal_sign"));
-        assert!(document.contains("navigator.credentials.get"));
-        assert!(document.contains("isConditionalMediationAvailable"));
-        assert!(document.contains("mediation: \"conditional\""));
-        assert!(document.contains("zerothConditionalPasskeyAbortController"));
-        assert!(document.contains("/passkeys/authenticate/options"));
-        assert!(document.contains("function zerothSubmitAction(form, submitter)"));
-        assert!(document.contains("submitter.hasAttribute(\"formaction\")"));
-        assert!(document.contains("zerothSubmitAction(form, submitter)"));
-        assert!(document.contains("function zerothBindSectionNav()"));
-        assert!(document.contains("new URL(\"/magic-links/poll\""));
-        assert!(document.contains("method: \"POST\""));
-        assert!(document.contains("JSON.stringify({ pollToken })"));
-        assert!(!document.contains("url.searchParams.set(\"token\", pollToken)"));
+        assert!(ZEROTH_UI_SCRIPT.contains("const payload = {};"));
+        assert!(ZEROTH_UI_SCRIPT.contains("if (displayName) payload.displayName = displayName;"));
+        assert!(ZEROTH_UI_SCRIPT.contains("payload.pictureUrl = null;"));
+        assert!(ZEROTH_UI_SCRIPT.contains("JSON.stringify(payload)"));
+        assert!(ZEROTH_UI_SCRIPT.contains("function zerothSignInWithWallet(button)"));
+        assert!(ZEROTH_UI_SCRIPT.contains("personal_sign"));
+        assert!(ZEROTH_UI_SCRIPT.contains("navigator.credentials.get"));
+        assert!(ZEROTH_UI_SCRIPT.contains("isConditionalMediationAvailable"));
+        assert!(ZEROTH_UI_SCRIPT.contains("mediation: \"conditional\""));
+        assert!(ZEROTH_UI_SCRIPT.contains("zerothConditionalPasskeyAbortController"));
+        assert!(ZEROTH_UI_SCRIPT.contains("/passkeys/authenticate/options"));
+        assert!(ZEROTH_UI_SCRIPT.contains("function zerothSubmitAction(form, submitter)"));
+        assert!(ZEROTH_UI_SCRIPT.contains("submitter.hasAttribute(\"formaction\")"));
+        assert!(ZEROTH_UI_SCRIPT.contains("zerothSubmitAction(form, submitter)"));
+        assert!(ZEROTH_UI_SCRIPT.contains("function zerothBindSectionNav()"));
+        assert!(ZEROTH_UI_SCRIPT.contains("new URL(\"/magic-links/poll\""));
+        assert!(ZEROTH_UI_SCRIPT.contains("method: \"POST\""));
+        assert!(ZEROTH_UI_SCRIPT.contains("JSON.stringify({ pollToken })"));
+        assert!(!ZEROTH_UI_SCRIPT.contains("url.searchParams.set(\"token\", pollToken)"));
+        assert!(!ZEROTH_UI_SCRIPT.contains("window.alert("));
+        assert!(!YL_VIN_LOGIN_SCRIPT.contains("window.alert("));
     }
 
     #[test]
@@ -4889,9 +5647,10 @@ mod tests {
             "https://app.example.com/callback",
         )));
 
-        assert!(document.contains("function zerothErrorMessage(body, fallback)"));
-        assert!(document.contains("body.errorDescription || body.error_description"));
-        assert!(document.contains("zerothErrorMessage(body, \"Sign in failed\")"));
+        assert!(document.contains("src=\"/ui.js\" defer"));
+        assert!(ZEROTH_UI_SCRIPT.contains("function zerothErrorMessage(body, fallback)"));
+        assert!(ZEROTH_UI_SCRIPT.contains("body.errorDescription || body.error_description"));
+        assert!(ZEROTH_UI_SCRIPT.contains("zerothErrorMessage(body, \"Sign in failed\")"));
     }
 
     #[test]
@@ -4921,6 +5680,8 @@ mod tests {
             current: true,
             created_at: None,
             expires_at: None,
+            last_used_at: None,
+            user_agent: None,
         });
         state.sessions.push(SessionUi {
             id: "ses_other&device".to_owned(),
@@ -4928,6 +5689,8 @@ mod tests {
             current: false,
             created_at: None,
             expires_at: None,
+            last_used_at: None,
+            user_agent: None,
         });
         state.applications.push(ApplicationUi {
             client_id: "browser-client".to_owned(),
@@ -4945,6 +5708,10 @@ mod tests {
         assert!(html.contains("Profile"));
         assert!(html.contains("Identities"));
         assert!(html.contains("Sessions"));
+        assert!(html.contains("Sign out other sessions"));
+        assert!(html.contains("Passkeys"));
+        assert!(html.contains("Password"));
+        assert!(html.contains("Danger zone"));
         assert!(html.contains("Applications"));
         assert!(html.contains("Sign-in methods"));
         assert!(html.contains("https://id.example.com/admin"));
@@ -4954,10 +5721,31 @@ mod tests {
         assert!(html.contains("/sessions?session_id=ses_other%26device"));
         assert!(html.contains("data-zeroth-method=\"DELETE\""));
         assert!(html.contains("id=\"security\""));
-        assert!(html.contains("zeroth-auth-group zeroth-hidden"));
+        assert!(!html.contains("zeroth-more-options"));
+        assert!(!html.contains("zeroth-magic-link-form"));
         assert!(!html.contains("id=\"login\""));
         assert!(html.contains("Example User"));
         assert!(html.contains("google-user"));
+    }
+
+    #[test]
+    fn account_html_hides_admin_link_when_disabled() {
+        let mut state = ZerothUiState::new(ZerothUiConfig::new(
+            "https://id.example.com",
+            "browser-client",
+            "https://app.example.com/callback",
+        ));
+        state.show_admin_link = false;
+        state.profile = Some(ProfileUi {
+            sub: "usr_member".to_owned(),
+            email: Some("member@example.com".to_owned()),
+            email_verified: true,
+            display_name: Some("Member".to_owned()),
+            picture_url: None,
+        });
+        let html = render_account_html(state);
+        assert!(!html.contains(">Admin</a>"));
+        assert!(html.contains("data-show-admin=\"false\""));
     }
 
     #[test]
@@ -4980,6 +5768,8 @@ mod tests {
             visible_login_methods: vec!["passkey".to_owned()],
             disabled: false,
             has_secret: false,
+            has_previous_secret: false,
+            previous_secret_expires_at: None,
         });
         state.providers.push(ProviderAdminUi {
             id: well_known::APPLE.to_owned(),
@@ -5136,25 +5926,33 @@ mod tests {
             ClientsAdminUiState::new("https://id.example.com").with_product_name("Zeroth"),
         );
 
-        assert!(document.contains("zeroth.adminToken"));
         assert!(document.contains("/favicon.svg"));
+        assert!(document.contains("href=\"/ui.css\""));
+        assert!(document.contains("href=\"/admin.css\""));
         assert!(document.contains("src=\"/profile-menu.js\" defer"));
-        assert!(document.contains("fetch(path"));
-        assert!(document.contains("loadAdmin().catch"));
-        assert!(document.contains("/__zeroth/db/status"));
-        assert!(document.contains("/local-auth/status"));
-        assert!(document.contains("allowError"));
-        assert!(document.contains("Database setup incomplete"));
-        assert!(document.contains("renderDbStatus"));
-        assert!(document.contains("/clients"));
-        assert!(document.contains("/users"));
-        assert!(document.contains("/providers/status"));
-        assert!(document.contains("/events"));
-        assert!(document.contains("URLSearchParams"));
-        assert!(document.contains("event_type"));
-        assert!(document.contains("function bindSectionNav()"));
-        assert!(document.contains("panel.hidden ="));
-        assert!(document.contains("zeroth-page-title"));
+        assert!(document.contains("src=\"/admin.js\" defer"));
+        assert!(!document.contains("<script>"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("zeroth.adminToken"));
+        assert!(!ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("sessionStorage.setItem("));
+        assert!(!ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("window.confirm("));
+        assert!(!ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("window.prompt("));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("fetch(path"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("loadAdmin().catch"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("/__zeroth/db/status"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("/__zeroth/db/ensure"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("/local-auth/status"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("allowError"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("Database setup incomplete"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("renderDbStatus"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("/clients"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("/users"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("/providers/status"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("/events"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("URLSearchParams"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("event_type"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("function bindSectionNav()"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("panel.hidden ="));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("zeroth-page-title"));
     }
 
     #[test]

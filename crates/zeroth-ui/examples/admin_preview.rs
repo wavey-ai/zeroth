@@ -61,6 +61,8 @@ fn main() {
         visible_login_methods: vec![],
         disabled: false,
         has_secret: true,
+        has_previous_secret: false,
+        previous_secret_expires_at: None,
     }];
     for (id, name, email, disabled, admin) in [
         (

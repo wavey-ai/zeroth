@@ -534,12 +534,54 @@ pub(super) async fn scim(mut request: Request, env: Env) -> worker::Result<Respo
     {
         return error_response(LifecycleError::missing());
     }
-    let db = env.d1(D1_BINDING)?;
+    let raw_authorization = request_header(&request, "Authorization")
+        .ok()
+        .flatten();
+    let has_bearer_syntax = raw_authorization
+        .as_deref()
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| !token.trim().is_empty() && token.len() <= 4096);
     let unauthorized = || LifecycleError {
         status: 401,
         code: "unauthorized",
         detail: "valid tenant provisioning credentials are required",
     };
+    if !has_bearer_syntax {
+        return error_response(unauthorized());
+    }
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
+        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+        let subjects = [
+            rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_SCIM_IP,
+                    window_seconds: 5 * 60,
+                    max_attempts: 300,
+                },
+                ip.as_str(),
+            ),
+            rate_limit_subject(
+                RateLimitPolicy {
+                    scope: RATE_LIMIT_SCOPE_SCIM_TENANT,
+                    window_seconds: 5 * 60,
+                    max_attempts: 300,
+                },
+                parts[0],
+            ),
+        ];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+    }
     let source = match provisioning::get_source(&db, parts[0]).await {
         Ok(Some(source)) if source.provider_id == "entra" => source,
         Ok(_) => return error_response(unauthorized()),
@@ -559,15 +601,10 @@ pub(super) async fn scim(mut request: Request, env: Env) -> worker::Result<Respo
     } else {
         None
     };
-    if !token.as_deref().is_some_and(|token| {
-        bearer_matches(
-            token,
-            request_header(&request, "Authorization")
-                .ok()
-                .flatten()
-                .as_deref(),
-        )
-    }) {
+    if !token
+        .as_deref()
+        .is_some_and(|token| bearer_matches(token, raw_authorization.as_deref()))
+    {
         return error_response(unauthorized());
     }
     let authority = DirectoryAuthority {
