@@ -27,6 +27,7 @@ mod tenants;
 use enterprise::provider_policy_hash;
 use enterprise::{is_enterprise_provider, AuthContext};
 
+use zeroth_oidc::issuer_key::es256_private_scalar_from_config;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
@@ -64,7 +65,6 @@ use zeroth_oidc::authorization_request_redirect_uri_registered_for_client;
 use zeroth_oidc::parse_authorization_request;
 #[cfg(any(test, target_arch = "wasm32"))]
 use zeroth_oidc::validate_authorization_request_for_client;
-#[cfg(any(test, target_arch = "wasm32"))]
 use zeroth_oidc::AuthorizationPrompt;
 use zeroth_oidc::{AuthorizationRequest, AuthorizationRequestError};
 use zeroth_oidc::{
@@ -24753,44 +24753,6 @@ fn es256_signing_key_from_config(
     })
 }
 
-fn es256_private_scalar_from_config(private_key: &str) -> Result<Vec<u8>, String> {
-    let trimmed = private_key.trim();
-    if trimmed.starts_with('{') {
-        let value = serde_json::from_str::<serde_json::Value>(trimmed)
-            .map_err(|error| format!("invalid ES256 JWK JSON: {error}"))?;
-        let d = value
-            .get("d")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "ES256 JWK private key is missing d".to_owned())?;
-        return decode_base64(d, "ES256 JWK d");
-    }
-
-    if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return hex_to_bytes(trimmed);
-    }
-
-    decode_base64(trimmed, "ES256 private key")
-}
-
-fn decode_base64(value: &str, field_name: &str) -> Result<Vec<u8>, String> {
-    URL_SAFE_NO_PAD
-        .decode(value)
-        .or_else(|_| URL_SAFE.decode(value))
-        .or_else(|_| STANDARD.decode(value))
-        .map_err(|error| format!("{field_name} must be base64url, base64, or hex: {error}"))
-        .and_then(|bytes| {
-            if bytes.len() == 32 {
-                Ok(bytes)
-            } else {
-                Err(format!("{field_name} must decode to 32 bytes"))
-            }
-        })
-}
-
-fn hex_to_bytes(value: &str) -> Result<Vec<u8>, String> {
-    hex_to_bytes_with_context(value, "ES256 private key")
-}
-
 fn hex_to_bytes_with_context(value: &str, field_name: &str) -> Result<Vec<u8>, String> {
     if value.len() % 2 != 0 {
         return Err(format!("invalid hex {field_name}: odd length"));
@@ -33630,6 +33592,19 @@ mod tests {
             picture: None,
             roles: vec!["user".to_owned()],
         }
+    }
+
+    #[test]
+    fn issuer_accepts_the_same_p256_key_in_pem_formats() {
+        let key = test_signing_key().signing_key;
+        let secret = p256::SecretKey::from_slice(&key.to_bytes()).unwrap();
+        let pkcs8 = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let sec1 = secret.to_sec1_pem(LineEnding::LF).unwrap();
+        for pem in [pkcs8.as_str(), sec1.as_str(), &pkcs8.replace('\n', "\\n")] {
+            let decoded = es256_signing_key_from_config("test", pem).unwrap();
+            assert_eq!(decoded.signing_key.verifying_key(), key.verifying_key());
+        }
+        assert!(es256_signing_key_from_config("test", "-----BEGIN PUBLIC KEY-----").is_err());
     }
 
     fn test_signing_key() -> Es256SigningKey {

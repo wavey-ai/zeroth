@@ -1,5 +1,7 @@
 //! OIDC protocol surface for Zeroth.
 
+pub mod issuer_key;
+
 /// Compatibility path for the portable service authentication crate.
 pub use zeroth_machine as service;
 
