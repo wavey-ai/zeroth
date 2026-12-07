@@ -1,7 +1,7 @@
 # Zeroth AWS API Gateway authorizer
 
 `crates/zeroth-aws-authorizer` is a reusable Rust HTTP API Lambda REQUEST authorizer for Zeroth's
-short-lived issuer tokens. It validates ES256 signatures against Zeroth's HTTPS
+short-lived issuer tokens. It validates ML-DSA-44 and ES256 signatures against Zeroth's HTTPS
 JWKS and checks the exact issuer, audience, client ID, issue time and expiry.
 Only public keys are fetched into AWS; the signing key stays with Zeroth. The
 authorization result includes the signed `sub` as `context.user` for the

@@ -53,6 +53,8 @@ options:
   --route HOST_OR_PATTERN
   --workers-dev true|false
   --out PATH
+  --jwt-key-id KID
+  --jwt-signing-alg ML-DSA-44|ES256
   --product-name NAME
   --session-cookie-domain DOMAIN
   --default-login-client-id CLIENT_ID
@@ -65,7 +67,7 @@ options:
   --google-workspace-client-id CLIENT_ID
   --google-workspace-domains DOMAIN[,DOMAIN]
   --apple-native-client-ids CLIENT_ID[,CLIENT_ID]
-  --google-native-client-ids CLIENT_ID[,CLIENT_ID]
+  --google-native-audiences-json JSON
   --spotify-native-client-ids CLIENT_ID[,CLIENT_ID]
   --magic-link-from EMAIL
   --magic-link-delivery cloudflare_email|webhook|resend|mailchannels
@@ -213,6 +215,12 @@ function main() {
       option(options, "tx-cookie-name", ["TX_COOKIE_NAME"]) ?? "zeroth_tx",
   };
 
+  setVar(vars, "JWT_KEY_ID", option(options, "jwt-key-id", ["JWT_KEY_ID"]));
+  const signingAlg = option(options, "jwt-signing-alg", ["JWT_SIGNING_ALG"]);
+  if (signingAlg && !["ML-DSA-44", "ES256"].includes(signingAlg)) {
+    throw new Error("JWT_SIGNING_ALG must be ML-DSA-44 or ES256");
+  }
+  setVar(vars, "JWT_SIGNING_ALG", signingAlg);
   setVar(
     vars,
     "SESSION_COOKIE_DOMAIN",
@@ -246,13 +254,19 @@ function main() {
       "APPLE_NATIVE_CLIENT_IDS",
     ]).join(","),
   );
-  setVar(
-    vars,
-    "GOOGLE_NATIVE_CLIENT_IDS",
-    listOption(options, "google-native-client-ids", [
-      "GOOGLE_NATIVE_CLIENT_IDS",
-    ]).join(","),
-  );
+  const googleAudiences = option(options, "google-native-audiences-json", ["GOOGLE_NATIVE_AUDIENCES_JSON"]);
+  if (googleAudiences) {
+    const mapping = JSON.parse(googleAudiences);
+    if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)
+        || Object.entries(mapping).some(([id, audiences]) =>
+          !id.trim() || !Array.isArray(audiences)
+          || audiences.some(aud => typeof aud !== "string" || !aud || /[^!-~]/.test(aud) || aud.includes("*")))) {
+      throw new Error("GOOGLE_NATIVE_AUDIENCES_JSON must map Zeroth client IDs to arrays of exact Google audiences");
+    }
+    vars.GOOGLE_NATIVE_AUDIENCES_JSON = JSON.stringify(mapping);
+  } else if (option(options, "google-native-client-ids", ["GOOGLE_NATIVE_CLIENT_IDS"])) {
+    throw new Error("Migrate the global Google native client IDs to GOOGLE_NATIVE_AUDIENCES_JSON, keyed by Zeroth client ID");
+  }
   setVar(
     vars,
     "SPOTIFY_NATIVE_CLIENT_IDS",

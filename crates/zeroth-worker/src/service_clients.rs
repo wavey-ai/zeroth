@@ -3,7 +3,8 @@ use super::*;
 #[cfg(any(test, target_arch = "wasm32"))]
 use zeroth_machine::build_service_access_token_claims;
 use zeroth_machine::{
-    verify_service_access_token, ServiceAccessTokenValidation, ServiceClient, ServiceJwks,
+    verify_service_access_token_with_issuer_keys, ServiceAccessTokenValidation, ServiceClient,
+    ServiceJwks,
 };
 #[cfg(target_arch = "wasm32")]
 use zeroth_machine::{
@@ -963,6 +964,9 @@ fn service_claims_for_introspection(
     now: i32,
 ) -> Option<zeroth_machine::ServiceAccessTokenClaims> {
     // Untrusted audience only chooses among this client's exact allowlist; verification authenticates it.
+    if token.len() > zeroth_machine::MAX_SERVICE_JWT_BYTES {
+        return None;
+    }
     let payload = token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -970,10 +974,9 @@ fn service_claims_for_introspection(
     if !client.allowed_audiences.iter().any(|v| v == aud) {
         return None;
     }
-    let keys = ServiceJwks::from_json(&serde_json::to_string(jwks).ok()?).ok()?;
-    let claims = verify_service_access_token(
+    let claims = verify_service_access_token_with_issuer_keys(
         token,
-        &keys,
+        &jwks.keys,
         &ServiceAccessTokenValidation {
             issuer: issuer.into(),
             audience: aud.into(),

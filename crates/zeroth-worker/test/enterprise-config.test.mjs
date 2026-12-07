@@ -62,6 +62,24 @@ test("installer writes only validated public enterprise vars and recognizes disa
   assert.equal(file.includes(fixture.GOOGLE_WORKSPACE_CLIENT_SECRET), false);
 });
 
+test("installer requires exact Google native audiences per relying client", (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "zeroth-native-config-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const output = join(temp, "wrangler.jsonc");
+  const args = ["scripts/install-config.mjs", "--d1-id", "12345678-1234-1234-1234-123456789abc", "--out", output];
+  const install = (vars) => spawnSync(process.execPath, args, {
+    cwd: new URL("../", import.meta.url), env: {...fixture, ...vars}, encoding: "utf8",
+  });
+  const audiences = {"wavey-ios":["ios-audience"],"wavey-desktop":["desktop-audience"]};
+  const success = install({GOOGLE_NATIVE_AUDIENCES_JSON:JSON.stringify(audiences)});
+  assert.equal(success.status, 0, success.stderr);
+  assert.deepEqual(JSON.parse(JSON.parse(readFileSync(output, "utf8")).vars.GOOGLE_NATIVE_AUDIENCES_JSON), audiences);
+  for (const value of ["[]", '{"wavey-ios":"audience"}', '{"wavey-ios":["*"]}', JSON.stringify({"wavey-ios":["audience\n"]})]) {
+    assert.notEqual(install({GOOGLE_NATIVE_AUDIENCES_JSON:value}).status, 0);
+  }
+  assert.notEqual(install({GOOGLE_NATIVE_CLIENT_IDS:"ios-audience"}).status, 0);
+});
+
 test("preflight CLI exits on incomplete configuration without leaking arbitrary input", () => {
   const secret = "sensitive-invalid-config-value";
   const result = spawnSync(process.execPath, ["scripts/check-enterprise-config.mjs", "--provider", "entra"], {

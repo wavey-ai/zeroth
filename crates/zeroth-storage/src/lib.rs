@@ -57,9 +57,13 @@ pub struct Migration {
 
 impl Migration {
     pub fn statements(&self) -> impl Iterator<Item = &'static str> {
+        // Trigger bodies contain internal semicolons. These migrations mark
+        // whole-statement boundaries for the D1 prepared-statement runner.
+        const BREAK: &str = "-- statement-break";
+        let delimiter = if self.sql.contains(BREAK) { BREAK } else { ";" };
         self.sql
-            .split(';')
-            .map(str::trim)
+            .split(delimiter)
+            .map(|sql| sql.trim().trim_end_matches(';'))
             .filter(|sql| !sql.is_empty())
     }
 }
@@ -203,6 +207,12 @@ pub mod migrations {
         sql: include_str!("../migrations/0020_magic_link_verification_code.sql"),
     };
 
+    pub const CLIENT_ORIGINS: Migration = Migration {
+        version: 21,
+        name: "client_origins",
+        sql: include_str!("../migrations/0021_client_origins.sql"),
+    };
+
     pub const ALL: &[Migration] = &[
         INIT,
         PASSKEYS,
@@ -224,6 +234,7 @@ pub mod migrations {
         SESSION_AND_CLIENT_LIFECYCLE,
         PASSWORD_RESETS,
         MAGIC_LINK_VERIFICATION_CODE,
+        CLIENT_ORIGINS,
     ];
 }
 
@@ -233,6 +244,7 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "zeroth_identities",
     "zeroth_account_identities",
     "zeroth_clients",
+    "zeroth_client_origins",
     "zeroth_auth_transactions",
     "zeroth_auth_codes",
     "zeroth_refresh_tokens",
@@ -597,11 +609,58 @@ mod tests {
     use rusqlite::{params, Connection};
 
     #[test]
+    fn client_origins_migration_backfills_legacy_registrations_and_maintains_shared_origins() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(migrations::INIT.sql).unwrap();
+        db.execute_batch(r#"INSERT INTO zeroth_clients
+            (id, name, redirect_uris_json, allowed_origins_json, created_at, updated_at, disabled_at) VALUES
+            ('a', 'A', '[]', '["https://shared.example","https://shared.example"]', 1, 1, NULL),
+            ('b', 'B', '[]', '["https://shared.example"]', 1, 1, NULL),
+            ('c', 'C', '[]', '["https://disabled.example"]', 1, 1, 1),
+            ('d', 'D', '[]', 'malformed', 1, 1, NULL),
+            ('e', 'E', '[]', '{"origin":"https://object.example"}', 1, 1, NULL),
+            ('f', 'F', '[]', '["https://mixed.example",1]', 1, 1, NULL)"#).unwrap();
+        for sql in migrations::CLIENT_ORIGINS.statements() {
+            db.execute(sql, []).unwrap();
+        }
+        let origins = || {
+            db.prepare("SELECT client_id, origin FROM zeroth_client_origins ORDER BY client_id")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            origins(),
+            vec![
+                ("a".into(), "https://shared.example".into()),
+                ("b".into(), "https://shared.example".into())
+            ]
+        );
+        db.execute("DELETE FROM zeroth_clients WHERE id='a'", [])
+            .unwrap();
+        assert_eq!(
+            origins(),
+            vec![("b".into(), "https://shared.example".into())]
+        );
+        db.execute_batch("BEGIN; UPDATE zeroth_clients SET disabled_at=1 WHERE id='b'; ROLLBACK;")
+            .unwrap();
+        assert_eq!(origins().len(), 1);
+        db.execute("UPDATE zeroth_clients SET disabled_at=1 WHERE id='b'", [])
+            .unwrap();
+        assert!(origins().is_empty());
+    }
+
+    #[test]
     fn init_migration_contains_auth_tables() {
         let sql = migrations::INIT.sql;
         for table in super::REQUIRED_TABLES.iter().copied().filter(|table| {
             !table.starts_with("zeroth_service_")
                 && !table.starts_with("zeroth_passkey_")
+                && *table != "zeroth_client_origins"
                 && *table != "zeroth_admin_memberships"
                 && *table != "zeroth_local_credentials"
                 && *table != "zeroth_magic_links"

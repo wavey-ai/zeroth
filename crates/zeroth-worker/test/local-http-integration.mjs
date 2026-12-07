@@ -43,7 +43,8 @@ const verifier = secret();
 const csrfSecret = secret();
 const privateJwk = generateKeyPairSync('ec', {namedCurve:'prime256v1'}).privateKey.export({format:'jwk'});
 const credentials = {
-  JWT_ES256_PRIVATE_KEY:JSON.stringify(privateJwk), JWT_KEY_ID:'local-http-only',
+  JWT_SIGNING_ALG:"ES256", JWT_ES256_PRIVATE_KEY:JSON.stringify(privateJwk), JWT_KEY_ID:'local-http-only',
+  HEADLESS_API_SECRET:secret(),
   CSRF_SECRET:csrfSecret, RATE_LIMIT_KEY:secret(), AUDIT_STREAM_TOKEN:secret(),
   TENANT_ALPHA_SCIM_TOKEN:secret(), TENANT_BETA_SCIM_TOKEN:secret(),
   TENANT_ALPHA_CLIENT_SECRET:secret(), TENANT_BETA_CLIENT_SECRET:secret()
@@ -75,7 +76,7 @@ function findDatabase(directory) {
   for(const entry of readdirSync(directory,{withFileTypes:true})) {
     const item=path.join(directory,entry.name);
     if(entry.isDirectory()) {const found=findDatabase(item);if(found)return found;}
-    else if(entry.name.endsWith('.sqlite')) return item;
+    else if(entry.name !== 'metadata.sqlite' && entry.name.endsWith('.sqlite')) return item;
   }
 }
 function sha(value) {return createHash('sha256').update(value).digest('hex');}
@@ -144,6 +145,55 @@ function seedMetadata() {
   statements.push({sql:"UPDATE zeroth_clients SET issuer_token_audience='fixture-downstream',issuer_token_ttl_seconds=600"});
   sql(statements);
 }
+async function checkBodyLimits(accessToken, csrf) {
+  const admin = {Cookie:`zeroth_session=${adminSid}`, Origin:base, "X-Zeroth-CSRF":csrf};
+  const routes = [
+    ['/clients', 'POST', 8192, admin],
+    ['/users?user_id=usr_shared', 'PATCH', 1024, admin],
+    ['/profile', 'PATCH', 4096, {Authorization: `Bearer ${accessToken}`}],
+    ['/v1/headless/magic-links/poll', 'POST', 16384, {'X-Zeroth-Timestamp': '1', 'X-Zeroth-Signature': 'unused'}],
+  ];
+  for (const [route, method, limit, authorization] of routes) {
+    const headers = {'Content-Type':'application/json', ...authorization};
+    const body = Buffer.alloc(limit + 1, ' ');
+    const declared = await fetch(base + route, {method, headers, body});
+    assert.equal(declared.status, 413, `${route} declared length`);
+    await declared.text();
+    const stream = new ReadableStream({start(controller) {
+      controller.enqueue(body.subarray(0, limit));
+      controller.enqueue(body.subarray(limit));
+      controller.close();
+    }});
+    const streamed = await fetch(base + route, {method, headers, body:stream, duplex:'half'});
+    assert.equal(streamed.status, 413, `${route} streamed length`);
+    await streamed.text();
+  }
+  check('management, profile and headless routes return 413 for declared and streamed oversized bodies',()=>{});
+}
+
+async function checkRateLimitConfiguration(config) {
+  for (const invalid of [undefined, 'invalid-key']) {
+    await stopServer();
+    const vars = {...config.vars, RATE_LIMIT_KEY:invalid};
+    writeFileSync(configPath,JSON.stringify({...config,vars}),{mode:0o600});
+    await startServer();
+    for (const route of ['/oauth/revoke','/oauth/introspect']) {
+      const {body} = await http(route,{method:'POST',form:{client_id:'app-beta',token:'unused'},status:503});
+      assert.equal(body.error, 'temporarily_unavailable');
+    }
+    const json = {pollToken:'unused'};
+    const browser = await http('/magic-links/poll',{method:'POST',headers:{Origin:base},json,status:503});
+    assert.equal(browser.body.error, 'temporarily_unavailable');
+    const route = '/v1/headless/magic-links/poll';
+    const timestamp = Math.floor(Date.now()/1000).toString();
+    const canonical = [timestamp, 'POST', route, sha(JSON.stringify(json))].join('\n');
+    const signature = createHmac('sha256',Buffer.from(credentials.HEADLESS_API_SECRET,'base64url')).update(canonical).digest('hex');
+    const headless = await http(route,{method:'POST',headers:{'X-Zeroth-Timestamp':timestamp,'X-Zeroth-Signature':signature},json,status:503});
+    assert.equal(headless.body.error, 'temporarily_unavailable');
+  }
+  check('missing and malformed rate-limit keys fail closed on revocation, introspection and both poll routes',()=>{});
+}
+
 async function exercise() {
   const scim=(tenant,suffix='')=>`/scim/v2/${tenant}/Users${suffix}`;
   const create=(tenant)=>({schemas:['urn:ietf:params:scim:schemas:core:2.0:User'],externalId:tenant.oid,userName:`${tenant.id}@fixture.example`,displayName:`Fixture ${tenant.id}`,active:true});
@@ -188,6 +238,7 @@ async function exercise() {
   const {kty,crv,x,y}=privateJwk;
   assert.equal(verify('sha256',Buffer.from(`${jwtHeader}.${jwtPayload}`),{key:createPublicKey({key:{kty,crv,x,y},format:'jwk'}),dsaEncoding:'ieee-p1363'},Buffer.from(jwtSignature,'base64url')),true);
   check('real enterprise refresh grants mint signed short-lived access tokens',()=>{assert.equal(claims.sub,'usr_shared');assert.equal(claims.aud,'app-beta');assert.ok(claims.exp-claims.iat<=300);});
+  await checkBodyLimits(issued.access_token, csrf);
   for(const sid of [aSid,bSid]) {
     const downstream=(await http('/tokens',{method:'POST',cookie:sid,headers:{Origin:base}})).body;
     const downstreamClaims=JSON.parse(Buffer.from(downstream.accessToken.split('.')[1],'base64url'));
@@ -216,6 +267,9 @@ async function exercise() {
   assert.equal(survivingDownstream.expiresIn,300);forbidden.push(survivingDownstream.accessToken);
   await http('/oauth/token',{method:'POST',form:{grant_type:'refresh_token',client_id:'app-alpha',refresh_token:aRefresh},status:400});
   await http('/oauth/token',{method:'POST',form:{grant_type:'authorization_code',client_id:'app-alpha',code:aCode,redirect_uri:`${base}/callback`,code_verifier:verifier},status:400});
+  // ES256 signs identical claims deterministically. Move past the first token's
+  // issued-at second so the credential-leak check can distinguish the two responses.
+  await delay(Math.max(0, (claims.iat + 1) * 1000 - Date.now() + 10));
   const stillActive=(await http('/oauth/token',{method:'POST',form:{grant_type:'refresh_token',client_id:'app-beta',refresh_token:bRefresh}})).body;
   assert.ok(stillActive.access_token);forbidden.push(stillActive.access_token,stillActive.refresh_token);
   check('a valid B session cannot bypass A offboarding, while B refresh issuance remains active',()=>{});
@@ -255,13 +309,23 @@ try {
   const config={name:'zeroth-local-http-integration',main:generated,compatibility_date:'2026-06-04',workers_dev:false,vars:{...credentials,PUBLIC_BASE_URL:base,PRODUCT_NAME:'Local HTTP integration',SESSION_COOKIE_NAME:'zeroth_session',ADMIN_USER_IDS:'usr_admin'},d1_databases:[{binding:'ZEROTH_DB',database_name:'zeroth-local-http',database_id:'00000000-0000-0000-0000-000000000001',remote:false}]};
   writeFileSync(configPath,JSON.stringify(config,null,2),{mode:0o600});
   const migrations=path.join(repo,'crates/zeroth-storage/migrations');
-  const schema=readdirSync(migrations).filter(name=>/^\d{4}_.*\.sql$/.test(name)).sort().map(name=>`${readFileSync(path.join(migrations,name),'utf8')}\nINSERT INTO zeroth_schema_migrations(version,name,applied_at) VALUES (${Number(name.slice(0,4))},'${name.slice(5,-4)}',${now});\n`).join('\n');
+  const schema=readdirSync(migrations).filter(name=>/^\d{4}_.*\.sql$/.test(name) && Number(name.slice(0,4))<21).sort().map(name=>`${readFileSync(path.join(migrations,name),'utf8')}\nINSERT INTO zeroth_schema_migrations(version,name,applied_at) VALUES (${Number(name.slice(0,4))},'${name.slice(5,-4)}',${now});\n`).join('\n');
   const schemaFile=path.join(scratch,'schema.sql');writeFileSync(schemaFile,schema,{mode:0o600});
   const schemaStarted=Date.now();
   run(wrangler,['d1','execute','ZEROTH_DB','--local','--config',configPath,'--persist-to',stateDir,'--file',schemaFile,'--json']);
   timings.schemaSeconds=(Date.now()-schemaStarted)/1000;
   databasePath=findDatabase(stateDir);assert.ok(databasePath,'Wrangler must create a local D1 SQLite database');
-  seedMetadata();const httpStarted=Date.now();await startServer();await exercise();timings.httpSeconds=(Date.now()-httpStarted)/1000;
+  seedMetadata();const httpStarted=Date.now();await startServer();
+  const adminPage = await http('/admin/tenants', {cookie:adminSid});
+  const migrationCsrf = adminPage.text.match(/data-csrf-token="([^"]+)"/)?.[1];
+  assert.ok(migrationCsrf);
+  await http('/__zeroth/db/ensure',{method:'POST',cookie:adminSid,headers:{Origin:base,'X-Zeroth-CSRF':migrationCsrf}});
+  const preflight = await http('/profile',{method:'OPTIONS',headers:{Origin:base,'Access-Control-Request-Method':'PATCH'},status:204});
+  assert.equal(preflight.response.headers.get('Access-Control-Allow-Origin'),base);
+  check('the Worker migrates existing registrations and serves CORS preflight from the origin index',()=>{});
+  await exercise();
+  await checkRateLimitConfiguration(config);
+  timings.httpSeconds=(Date.now()-httpStarted)/1000;
   console.log(`Passed ${checks} real Worker/D1 HTTP integration checks. Synthetic local state: ${scratch}`);
 } catch(error) {
   console.error(redact(error.stack||error));console.error(`Private local diagnostics: ${scratch}`);process.exitCode=1;

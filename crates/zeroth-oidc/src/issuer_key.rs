@@ -59,3 +59,22 @@ fn hex_to_bytes(value: &str) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
+
+use zeroth_machine::crypto::{JwtSigningKey, SigningAlgorithm};
+
+pub fn signing_key_from_config(
+    algorithm: SigningAlgorithm,
+    private_key: &str,
+) -> Result<JwtSigningKey, String> {
+    match algorithm {
+        SigningAlgorithm::MlDsa44 => {
+            JwtSigningKey::ml_dsa_from_config(private_key).map_err(String::from)
+        }
+        SigningAlgorithm::Es256 => {
+            let scalar = es256_private_scalar_from_config(private_key)?;
+            p256::ecdsa::SigningKey::from_slice(&scalar)
+                .map(JwtSigningKey::Es256)
+                .map_err(|_| "invalid ES256 private key".into())
+        }
+    }
+}

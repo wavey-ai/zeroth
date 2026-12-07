@@ -14,11 +14,11 @@
 <h2>1. Register the service</h2>
 <p>Apply the ordinary Zeroth schema migrations, including <code>0017_service_clients</code>, before enabling the new endpoints. Use an administrator session to open <code>/admin/service-clients</code>. Select an existing tenant and register a service ID beginning with <code>svc_</code>, a display name, allowed API audiences, allowed scopes and a public JWKS. Choose a token lifetime between 60 and 600 seconds.</p>
 <p>Service identities have their own registry and do not create human accounts, browser sessions, ID tokens or refresh tokens. Their tenant binding is permanent. Tenant disablement blocks new service-token issuance.</p>
-<p>Generate an ES256 key in a secure directory outside the source checkout. The existing key generator produces both the private scalar and public JWKS:</p>
+<p>Generate an ML-DSA-44 key in a secure directory outside the source checkout. The existing key generator produces both the private seed and public JWKS.</p>
 <pre>umask 077
 zeroth signing-key --kid tier-key-v1 --format json &gt; /secure/tier-key.json
 jq '.public_jwks' /secure/tier-key.json</pre>
-<p>Paste only the public JWKS into the console. Keep the private file in the tier’s secret store. Register one to eight ES256/P-256 public keys with distinct <code>kid</code> values. Private JWK fields, unknown key parameters and unsupported algorithms are rejected.</p>
+<p>Paste only the public JWKS into the console. Keep the private file in the tier’s secret store. Register one to eight ML-DSA-44 or ES256 public keys with distinct <code>kid</code> values. Private JWK fields, unknown key parameters and unsupported algorithms are rejected.</p>
 <pre>{
   "id": "svc_beta_runner",
   "tenantId": "beta",
@@ -32,8 +32,8 @@ jq '.public_jwks' /secure/tier-key.json</pre>
 <p>The JSON above illustrates the management fields; replace the key placeholder with the public object emitted by the CLI. Administrators can also use <code>GET /service-clients?tenant_id=beta</code> and <code>POST /service-clients</code>. Browser mutations require the existing same-origin and <code>X-Zeroth-CSRF</code> checks. Updates must include the current <code>expectedRevision</code>.</p>
 
 <h2>2. Obtain an access token</h2>
-<p>Generate a fresh assertion for every HTTP attempt. The CLI reads the private scalar or private JWK from standard input, creates a random assertion identifier and signs a two-minute assertion. It writes the assertion without a trailing newline so curl can read it directly from a file.</p>
-<pre>jq -r '.jwt_es256_private_key' /secure/tier-key.json |
+<p>Generate a fresh assertion for every HTTP attempt. The CLI reads the ML-DSA-44 seed or ES256 private key from standard input, creates a random assertion identifier and signs a two-minute assertion. It writes the assertion without a trailing newline so curl can read it directly from a file.</p>
+<pre>jq -r '.jwt_ml_dsa_44_private_key' /secure/tier-key.json |
   zeroth service-assertion \
     --client-id svc_beta_runner \
     --key-id tier-key-v1 \

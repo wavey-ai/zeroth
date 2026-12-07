@@ -1,6 +1,6 @@
 /** Local workerd/D1 acceptance tests for service identities; uses only synthetic credentials. */
 import assert from 'node:assert/strict';
-import {createPublicKey, generateKeyPairSync, randomBytes, sign, verify} from 'node:crypto';
+import {createHash, createPublicKey, generateKeyPairSync, randomBytes, sign, verify} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import {chmodSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -22,14 +22,14 @@ const buildDir = path.join(scratch, 'build');
 const generated = process.env.WORKER_ENTRY || path.join(buildDir, 'index.js');
 const secret = () => randomBytes(32).toString('base64url');
 const adminSid = `sess_${secret()}`;
-const issuerKey = generateKeyPairSync('ec', {namedCurve:'prime256v1'});
-const issuerJwk = issuerKey.privateKey.export({format:'jwk'});
+const bootstrapToken = secret();
+const issuerSeed = secret();
 const agentV1 = generateKeyPairSync('ec', {namedCurve:'prime256v1'});
-const agentV2 = generateKeyPairSync('ec', {namedCurve:'prime256v1'});
+const agentV2 = generateKeyPairSync('ml-dsa-44');
 const stranger = generateKeyPairSync('ec', {namedCurve:'prime256v1'});
-const publicJwk = (key,kid) => ({...key.publicKey.export({format:'jwk'}),kid,alg:'ES256',use:'sig'});
-const credentials = {JWT_ES256_PRIVATE_KEY:JSON.stringify(issuerJwk),JWT_KEY_ID:'machine-http-issuer',CSRF_SECRET:secret(),RATE_LIMIT_KEY:secret()};
-const forbidden = [adminSid,...Object.values(credentials),issuerJwk.d,agentV1.privateKey.export({format:'jwk'}).d,agentV2.privateKey.export({format:'jwk'}).d];
+const publicJwk = (key,kid) => ({...key.publicKey.export({format:'jwk'}),kid,alg:key.publicKey.asymmetricKeyType === 'ec' ? 'ES256' : 'ML-DSA-44',use:'sig'});
+const credentials = {JWT_ML_DSA_44_PRIVATE_KEY:`ml-dsa-44:${issuerSeed}`,JWT_KEY_ID:'machine-http-issuer',CSRF_SECRET:secret(),RATE_LIMIT_KEY:secret(),ADMIN_TOKEN_SHA256:createHash('sha256').update(bootstrapToken).digest('hex')};
+const forbidden = [adminSid,bootstrapToken,...Object.values(credentials),issuerSeed,agentV1.privateKey.export({format:'jwk'}).d,agentV2.privateKey.export({format:'jwk'}).priv];
 const redact = text => forbidden.reduce((result,value) => result.replaceAll(value,'[synthetic credential]'),String(text));
 const safeNames = new Set(['PATH','HOME','USER','LANG','LC_ALL','SHELL','TMPDIR','CARGO_HOME','RUSTUP_HOME','RUSTUP_TOOLCHAIN','RUSTFLAGS','RUSTDOCFLAGS','SSL_CERT_FILE','SSL_CERT_DIR','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','WASM_BINDGEN_BIN','ESBUILD_BIN']);
 const safeEnv = {...Object.fromEntries(Object.entries(process.env).filter(([key])=>safeNames.has(key))),WRANGLER_SEND_METRICS:'false',CI:'true',NO_COLOR:'1'};
@@ -53,7 +53,7 @@ function findDb(directory) {
   for(const entry of readdirSync(directory,{withFileTypes:true})) {
     const file=path.join(directory,entry.name);
     if(entry.isDirectory()) {const found=findDb(file);if(found)return found;}
-    else if(entry.name.endsWith('.sqlite')) return file;
+    else if(entry.name !== 'metadata.sqlite' && entry.name.endsWith('.sqlite')) return file;
   }
 }
 async function port() {
@@ -89,10 +89,14 @@ async function http(route,{method='GET',json,form,cookie,token,status=200,header
 }
 function assertion(client,{key=agentV1,kid='agent-v1',endpoint='/oauth/token',claims={}}={}) {
   const now=Math.floor(Date.now()/1000);
-  const header=Buffer.from(JSON.stringify({alg:'ES256',kid,typ:'JWT'})).toString('base64url');
+  const alg = publicJwk(key, kid).alg;
+  const header=Buffer.from(JSON.stringify({alg,kid,typ:'JWT'})).toString('base64url');
   const payload=Buffer.from(JSON.stringify({iss:client.id,sub:client.id,aud:`${issuer}${endpoint}`,iat:now,exp:now+120,jti:secret(),...claims})).toString('base64url');
   const unsigned=`${header}.${payload}`;
-  const token=`${unsigned}.${sign('sha256',Buffer.from(unsigned),{key:key.privateKey,dsaEncoding:'ieee-p1363'}).toString('base64url')}`;
+  const signature = alg === 'ML-DSA-44'
+    ? sign(null, Buffer.from(unsigned), key.privateKey)
+    : sign('sha256', Buffer.from(unsigned), {key:key.privateKey,dsaEncoding:'ieee-p1363'});
+  const token=`${unsigned}.${signature.toString('base64url')}`;
   forbidden.push(token);return token;
 }
 function issueForm(client,options={}) {
@@ -144,8 +148,16 @@ async function exercise() {
   assert.ok(issued.access_token);forbidden.push(issued.access_token);
   const [header,payload,signature]=issued.access_token.split('.');
   const claims=JSON.parse(Buffer.from(payload,'base64url'));
+  const discovery = (await http('/.well-known/openid-configuration')).body;
+  assert.deepEqual(discovery.id_token_signing_alg_values_supported, ['ML-DSA-44']);
+  const jwk = (await http('/.well-known/jwks.json')).body.keys[0];
+  assert.equal(jwk.alg, 'ML-DSA-44');
+  assert.equal(jwk.kty, 'AKP');
+  assert.equal(JSON.parse(Buffer.from(header, 'base64url')).kid, jwk.kid);
+  assert.equal(jwk.priv, undefined);
+  const publicKey = createPublicKey({key:jwk,format:'jwk'});
   check('machine grant returns a verifiable, bounded service access token without human grants',()=>{
-    assert.equal(verify('sha256',Buffer.from(`${header}.${payload}`),{key:issuerKey.publicKey,dsaEncoding:'ieee-p1363'},Buffer.from(signature,'base64url')),true);
+    assert.equal(verify(null,Buffer.from(`${header}.${payload}`),publicKey,Buffer.from(signature,'base64url')),true);
     assert.equal(claims.principal_type,'service');assert.equal(claims.token_use,'access');assert.equal(claims.tenant_id,'alpha');assert.equal(claims.client_id,alpha.id);assert.equal(claims.aud,audience);assert.equal(claims.scope,'releases:read');assert.ok(claims.exp-claims.iat<=600);assert.equal(issued.id_token,undefined);assert.equal(issued.refresh_token,undefined);
   });
   await http('/oauth/token',{method:'POST',form,status:401});
@@ -195,18 +207,29 @@ try {
   if(!process.env.WORKER_ENTRY)run(builder,['--release','--no-opt','--no-panic-recovery','--out-dir',buildDir,workerDir,'--locked'],{cwd:workerDir,env:{...safeEnv,CARGO_TARGET_DIR:process.env.ZEROTH_HTTP_TARGET_DIR||path.join(scratch,'cargo-target')}});
   assert.ok(existsSync(generated));
   base=`http://127.0.0.1:${await port()}`;
-  writeFileSync(configPath,JSON.stringify({name:'zeroth-machine-local',main:generated,compatibility_date:'2026-06-04',workers_dev:false,vars:{...credentials,PUBLIC_BASE_URL:issuer,PRODUCT_NAME:'Machine HTTP tests',SESSION_COOKIE_NAME:'zeroth_session',ADMIN_USER_IDS:'usr_machine_admin'},d1_databases:[{binding:'ZEROTH_DB',database_name:'zeroth-machine-local',database_id:'00000000-0000-0000-000000000001',remote:false}]},null,2),{mode:0o600});
+  writeFileSync(configPath,JSON.stringify({name:'zeroth-machine-local',main:generated,compatibility_date:'2026-06-04',workers_dev:false,vars:{...credentials,PUBLIC_BASE_URL:issuer,PRODUCT_NAME:'Machine HTTP tests',SESSION_COOKIE_NAME:'zeroth_session'},d1_databases:[{binding:'ZEROTH_DB',database_name:'zeroth-machine-local',database_id:'00000000-0000-0000-000000000001',remote:false}]},null,2),{mode:0o600});
   const now=Math.floor(Date.now()/1000);
-  const directory=path.join(repo,'crates/zeroth-storage/migrations');
-  const schema=readdirSync(directory).filter(name=>/^\d{4}_.*\.sql$/.test(name)).sort().map(name=>`${readFileSync(path.join(directory,name),'utf8')}\nINSERT INTO zeroth_schema_migrations(version,name,applied_at) VALUES(${Number(name.slice(0,4))},'${name.slice(5,-4)}',${now});`).join('\n');
-  const schemaFile=path.join(scratch,'schema.sql');writeFileSync(schemaFile,schema,{mode:0o600});
-  run(wrangler,['d1','execute','ZEROTH_DB','--local','--config',configPath,'--persist-to',stateDir,'--file',schemaFile,'--json']);
+  await start();
+  const bootstrap = {method:'POST',token:bootstrapToken};
+  await http('/__zeroth/db/ensure',{method:'POST',status:401});
+  const first = (await http('/__zeroth/db/ensure',bootstrap)).body;
+  assert.deepEqual(first.migrationsSkipped,[]);
+  assert.ok(first.migrationsApplied.includes('client_origins'));
+  const repeat = (await http('/__zeroth/db/ensure',bootstrap)).body;
+  assert.deepEqual(repeat.migrationsApplied,[]);
+  assert.deepEqual(repeat.migrationsSkipped,first.migrationsApplied);
   databasePath=findDb(stateDir);assert.ok(databasePath);
+  check('authenticated first install initializes an empty D1 database without creating users and is safe to repeat',()=>{
+    assert.equal(sql([{sql:'SELECT COUNT(*) AS count FROM zeroth_users'}])[0][0].count,0);
+  });
   sql([
     {sql:'INSERT INTO zeroth_users(id,display_name,created_at,updated_at) VALUES (?,?,?,?)',params:['usr_machine_admin','Machine test administrator',now,now]},
+    {sql:'INSERT INTO zeroth_admin_memberships(user_id,granted_by,created_at,updated_at) VALUES (?,?,?,?)',params:['usr_machine_admin','fixture',now,now]},
     {sql:'INSERT INTO zeroth_sessions(id,user_id,created_at,expires_at) VALUES (?,?,?,?)',params:[adminSid,'usr_machine_admin',now,now+3600]},
     ...['alpha','beta'].map(id=>({sql:'INSERT INTO zeroth_tenants(id,name,created_at,updated_at) VALUES (?,?,?,?)',params:[id,`Fixture ${id}`,now,now]}))
   ]);
-  await start();await exercise();report.passed=true;console.log(`Passed ${checks} real service-identity HTTP checks.`);
+  await http('/__zeroth/db/ensure',{...bootstrap,status:401});
+  check('an active administrator closes bootstrap bearer access');
+  await exercise();report.passed=true;console.log(`Passed ${checks} real service-identity HTTP checks.`);
 }catch(error) {console.error(redact(error.stack||error));console.error(`Private diagnostics: ${scratch}`);process.exitCode=1;}
 finally {await stop();report.checks=checks;report.workerEntry=generated;writeFileSync(path.join(scratch,'result.json'),JSON.stringify(report,null,2),{mode:0o600});console.log(`Local results: ${scratch}`);}

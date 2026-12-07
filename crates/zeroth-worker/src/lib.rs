@@ -27,7 +27,6 @@ mod tenants;
 use enterprise::provider_policy_hash;
 use enterprise::{is_enterprise_provider, AuthContext};
 
-use zeroth_oidc::issuer_key::es256_private_scalar_from_config;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
@@ -51,6 +50,8 @@ use sha2::{Digest, Sha256};
 use sha3::Keccak256;
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{borrow::Cow, collections::BTreeMap};
 use zeroth_core::{AuthTransaction, Client, ClientId, ProviderId, ScopeSet, Subject, UserId};
@@ -60,6 +61,9 @@ use zeroth_core::{
     PASSWORD_PBKDF2_MIN_ITERATIONS,
 };
 use zeroth_core::{PASSWORD_PBKDF2_ITERATIONS, PASSWORD_SCHEME_PBKDF2_SHA256};
+use zeroth_machine::crypto::{JwtSigningKey, SigningAlgorithm};
+#[cfg(any(test, target_arch = "wasm32"))]
+use zeroth_oidc::issuer_key::signing_key_from_config;
 use zeroth_oidc::authorization_request_redirect_uri_registered_for_client;
 #[cfg(target_arch = "wasm32")]
 use zeroth_oidc::parse_authorization_request;
@@ -187,7 +191,8 @@ const CLIENT_ADMISSION_IDENTITIES_SQL: &str = "SELECT provider_id, email, email_
      LIMIT ?3";
 const SESSION_TTL_SECONDS: i32 = 60 * 60 * 24 * 30;
 const AUTH_TRANSACTION_CLEANUP_LIMIT: i32 = 64;
-const CORS_ORIGIN_SCAN_LIMIT: i32 = 256;
+const ACTIVE_ORIGIN_SQL: &str = "SELECT 1 AS allowed FROM zeroth_client_origins
+    WHERE origin = ? LIMIT 1";
 const CLIENT_LIST_LIMIT: i32 = 256;
 const CLIENT_MANAGEMENT_BODY_LIMIT: usize = 8 * 1024;
 const CLIENT_ID_MAX_CHARS: usize = 128;
@@ -1280,23 +1285,8 @@ struct DiscoveryResponse {
     authorization_response_iss_parameter_supported: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct JwksResponse {
-    keys: Vec<JwkKey>,
-}
-
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct JwkKey {
-    kty: String,
-    #[serde(rename = "use")]
-    key_use: String,
-    kid: String,
-    alg: String,
-    crv: String,
-    x: String,
-    y: String,
-}
+type JwksResponse = ZerothJwks;
+type JwkKey = ZerothJwk;
 
 #[derive(Debug, Clone, Serialize)]
 struct TokenResponse {
@@ -1361,19 +1351,16 @@ struct JwtClaims {
     roles: Vec<String>,
 }
 
-#[derive(Clone)]
-struct Es256SigningKey {
+struct IssuerSigningKey {
     kid: String,
-    signing_key: SigningKey,
+    key: JwtSigningKey,
 }
 
 #[cfg(target_arch = "wasm32")]
-#[derive(Clone)]
 struct CachedSigningMaterial {
-    kid: String,
     private_key: String,
     previous_public_jwks: Option<String>,
-    signing_key: Es256SigningKey,
+    signing_key: IssuerSigningKey,
     jwks: JwksResponse,
 }
 
@@ -1396,7 +1383,7 @@ struct CachedAppleClientSecret {
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static SIGNING_MATERIAL_CACHE: RefCell<Option<CachedSigningMaterial>> = const { RefCell::new(None) };
+    static SIGNING_MATERIAL_CACHE: RefCell<Option<Rc<CachedSigningMaterial>>> = const { RefCell::new(None) };
     static APPLE_CLIENT_SECRET_CACHE: RefCell<Option<CachedAppleClientSecret>> = const { RefCell::new(None) };
     static PROVIDER_JWKS_CACHE: RefCell<ProviderJwksCache> = const {
         RefCell::new(ProviderJwksCache { entries: Vec::new() })
@@ -1442,7 +1429,7 @@ struct DbSchemaStatusResponse {
 #[serde(rename_all = "camelCase")]
 struct SigningKeyStatusResponse {
     active_kid: String,
-    algorithm: &'static str,
+    algorithm: String,
     previous_kids: Vec<String>,
     total_published_keys: usize,
     rotation_hint: &'static str,
@@ -1537,12 +1524,6 @@ struct ClientRow {
     confidential: i32,
     #[serde(default)]
     disabled_at: Option<i32>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ClientOriginsRow {
-    #[serde(default)]
-    allowed_origins_json: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3996,12 +3977,14 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
                 })
                 .collect(),
         }),
-        (Method::Get, "/.well-known/openid-configuration") => {
-            json(&discovery_response(&server_config(&env, &url)))
-        }
-        (Method::Get, "/.well-known/oauth-authorization-server") => {
-            json(&discovery_response(&server_config(&env, &url)))
-        }
+        (Method::Get, "/.well-known/openid-configuration") => json(&discovery_response(
+            &server_config(&env, &url),
+            signing_algorithm_from_env(&env)?,
+        )),
+        (Method::Get, "/.well-known/oauth-authorization-server") => json(&discovery_response(
+            &server_config(&env, &url),
+            signing_algorithm_from_env(&env)?,
+        )),
         (Method::Get, "/.well-known/jwks.json") => jwks(env),
         (Method::Get, "/.well-known/apple-app-site-association") => apple_app_site_association(env),
         (Method::Get, "/favicon.ico" | "/favicon.svg") => favicon(),
@@ -5231,7 +5214,7 @@ async fn oauth_token(mut request: Request, env: Env) -> worker::Result<Response>
     }
 
     let now = unix_timestamp_seconds();
-    let signing_key = signing_key_from_env(&env)?;
+    let material = signing_material_from_env(&env)?;
     let config = server_config(&env, &request_url);
     let response = match form.grant_type.as_str() {
         "authorization_code" => {
@@ -5240,7 +5223,7 @@ async fn oauth_token(mut request: Request, env: Env) -> worker::Result<Response>
                 &request,
                 &env,
                 &config,
-                &signing_key,
+                &material.signing_key,
                 &registered_client,
                 &form,
                 now,
@@ -5253,7 +5236,7 @@ async fn oauth_token(mut request: Request, env: Env) -> worker::Result<Response>
                 &request,
                 &env,
                 &config,
-                &signing_key,
+                &material.signing_key,
                 &registered_client,
                 &form,
                 now,
@@ -5266,7 +5249,7 @@ async fn oauth_token(mut request: Request, env: Env) -> worker::Result<Response>
                 &request,
                 &env,
                 &config,
-                &signing_key,
+                &material.signing_key,
                 &registered_client,
                 &form,
                 now,
@@ -5305,7 +5288,7 @@ async fn authorization_code_token(
     request: &Request,
     env: &Env,
     config: &ZerothServerConfig,
-    signing_key: &Es256SigningKey,
+    signing_key: &IssuerSigningKey,
     client: &RegisteredClient,
     form: &TokenExchangeForm,
     now: i32,
@@ -5418,7 +5401,7 @@ async fn refresh_token_token(
     request: &Request,
     env: &Env,
     config: &ZerothServerConfig,
-    signing_key: &Es256SigningKey,
+    signing_key: &IssuerSigningKey,
     client: &RegisteredClient,
     form: &TokenExchangeForm,
     now: i32,
@@ -5565,7 +5548,7 @@ async fn native_provider_token(
     request: &Request,
     env: &Env,
     config: &ZerothServerConfig,
-    signing_key: &Es256SigningKey,
+    signing_key: &IssuerSigningKey,
     client: &RegisteredClient,
     form: &TokenExchangeForm,
     now: i32,
@@ -5586,11 +5569,15 @@ async fn native_provider_token(
         Ok(scope) => scope,
         Err(error) => return token_exchange_error_json(&error, 400),
     };
-    let provider_client_id =
-        match native_provider_client_id(env, fields.provider_id, fields.provider_client_id) {
-            Ok(provider_client_id) => provider_client_id,
-            Err(error) => return token_exchange_error_json(&error, 400),
-        };
+    let provider_client_id = match native_provider_client_id(
+        env,
+        fields.provider_id,
+        &client.client.id.0,
+        fields.provider_client_id,
+    ) {
+        Ok(provider_client_id) => provider_client_id,
+        Err(error) => return token_exchange_error_json(&error, 400),
+    };
 
     let resolved = match resolve_native_provider_profile(&fields, &provider_client_id, now).await {
         Ok(resolved) => resolved,
@@ -5728,36 +5715,37 @@ async fn oauth_revoke(mut request: Request, env: Env) -> worker::Result<Response
     }
     let db = env.d1(D1_BINDING)?;
     let now = unix_timestamp_seconds();
-    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
-        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
-        let subjects = [
-            rate_limit_subject(
-                RateLimitPolicy {
-                    scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_IP,
-                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
-                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
-                },
-                ip.as_str(),
-            ),
-            rate_limit_subject(
-                RateLimitPolicy {
-                    scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_CLIENT,
-                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
-                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
-                },
-                form.client_id.as_str(),
-            ),
-        ];
-        if let Some(blocked) =
-            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
-        if let Some(blocked) =
-            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
+    let Ok(rate_limit_key) = rate_limit_key_from_env(&env) else {
+        return rate_limit_unavailable_json();
+    };
+    let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+    let subjects = [
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_IP,
+                window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+            },
+            ip.as_str(),
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_OAUTH_REVOKE_CLIENT,
+                window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+            },
+            form.client_id.as_str(),
+        ),
+    ];
+    if let Some(blocked) =
+        rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
     }
     let registered_client = match get_registered_client(&db, &form.client_id).await? {
         Some(client) => client,
@@ -5841,36 +5829,37 @@ async fn oauth_introspect(mut request: Request, env: Env) -> worker::Result<Resp
 
     let db = env.d1(D1_BINDING)?;
     let now = unix_timestamp_seconds();
-    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
-        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
-        let subjects = [
-            rate_limit_subject(
-                RateLimitPolicy {
-                    scope: RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_IP,
-                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
-                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
-                },
-                ip.as_str(),
-            ),
-            rate_limit_subject(
-                RateLimitPolicy {
-                    scope: RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_CLIENT,
-                    window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
-                    max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
-                },
-                form.client_id.as_str(),
-            ),
-        ];
-        if let Some(blocked) =
-            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
-        if let Some(blocked) =
-            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
+    let Ok(rate_limit_key) = rate_limit_key_from_env(&env) else {
+        return rate_limit_unavailable_json();
+    };
+    let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+    let subjects = [
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_IP,
+                window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+            },
+            ip.as_str(),
+        ),
+        rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_OAUTH_INTROSPECT_CLIENT,
+                window_seconds: OAUTH_TOKEN_RATE_LIMIT_WINDOW_SECONDS,
+                max_attempts: OAUTH_TOKEN_RATE_LIMIT_MAX_ATTEMPTS,
+            },
+            form.client_id.as_str(),
+        ),
+    ];
+    if let Some(blocked) =
+        rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
     }
     let registered_client = match get_registered_client(&db, &form.client_id).await? {
         Some(client) => client,
@@ -9235,26 +9224,27 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
     let config = server_config(&env, &url);
     let db = env.d1(D1_BINDING)?;
     let now = unix_timestamp_seconds();
-    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
-        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
-        let subjects = [rate_limit_subject(
-            RateLimitPolicy {
-                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP,
-                window_seconds: 5 * 60,
-                max_attempts: 240,
-            },
-            ip.as_str(),
-        )];
-        if let Some(blocked) =
-            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
-        if let Some(blocked) =
-            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
+    let Ok(rate_limit_key) = rate_limit_key_from_env(&env) else {
+        return rate_limit_unavailable_json();
+    };
+    let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+    let subjects = [rate_limit_subject(
+        RateLimitPolicy {
+            scope: RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP,
+            window_seconds: 5 * 60,
+            max_attempts: 240,
+        },
+        ip.as_str(),
+    )];
+    if let Some(blocked) =
+        rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
     }
     let Some(origin) = request_origin(&request)? else {
         return oauth_error_json("invalid_request", "Origin header is required", 403);
@@ -9318,26 +9308,24 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
         .filter(|value| !value.is_empty());
 
     if let Some(raw_code) = submitted_code {
-        if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
-            let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
-            let subjects = [rate_limit_subject(
-                RateLimitPolicy {
-                    scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP,
-                    window_seconds: 15 * 60,
-                    max_attempts: 20,
-                },
-                ip.as_str(),
-            )];
-            if let Some(blocked) =
-                rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
-            {
-                return rate_limit_error_json(blocked.retry_after_seconds);
-            }
-            if let Some(blocked) =
-                rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
-            {
-                return rate_limit_error_json(blocked.retry_after_seconds);
-            }
+        let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
+        let subjects = [rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP,
+                window_seconds: 15 * 60,
+                max_attempts: 20,
+            },
+            ip.as_str(),
+        )];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
         }
         let Some(expected_hash) = row.verification_code_hash.as_deref() else {
             invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
@@ -9726,17 +9714,19 @@ async fn authenticate_headless_request(
             401,
         )?));
     };
-    let body = request
-        .bytes()
-        .await
-        .map_err(|error| worker_error(format!("failed to read request body: {error}")))?;
-    if body.len() > HEADLESS_BODY_LIMIT_BYTES {
-        return Ok(Err(oauth_error_json(
-            "invalid_request",
-            "request body exceeds maximum size",
-            413,
-        )?));
-    }
+    let body = match read_bounded_request_bytes(request, HEADLESS_BODY_LIMIT_BYTES).await {
+        Ok(body) => body,
+        Err(BoundedBodyError::TooLarge) => {
+            return Ok(Err(oauth_error_json(
+                "invalid_request",
+                "request body exceeds maximum size",
+                413,
+            )?))
+        }
+        Err(BoundedBodyError::Invalid(error)) => {
+            return Ok(Err(oauth_error_json("invalid_request", &error, 400)?))
+        }
+    };
     let method = request.method().to_string();
     if let Err(error) = verify_headless_signature(
         &secret.0,
@@ -10144,25 +10134,26 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
         .map(str::to_owned)
         .or(rate_limit_request_ip(&request)?)
         .unwrap_or_else(|| "missing".to_owned());
-    if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
-        let subjects = [rate_limit_subject(
-            RateLimitPolicy {
-                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP,
-                window_seconds: 5 * 60,
-                max_attempts: 240,
-            },
-            ip.as_str(),
-        )];
-        if let Some(blocked) =
-            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
-        if let Some(blocked) =
-            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
-        {
-            return rate_limit_error_json(blocked.retry_after_seconds);
-        }
+    let Ok(rate_limit_key) = rate_limit_key_from_env(&env) else {
+        return rate_limit_unavailable_json();
+    };
+    let subjects = [rate_limit_subject(
+        RateLimitPolicy {
+            scope: RATE_LIMIT_SCOPE_MAGIC_LINK_POLL_IP,
+            window_seconds: 5 * 60,
+            max_attempts: 240,
+        },
+        ip.as_str(),
+    )];
+    if let Some(blocked) =
+        rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
+    }
+    if let Some(blocked) =
+        rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+    {
+        return rate_limit_error_json(blocked.retry_after_seconds);
     }
     let poll_token_hash = hash_secret(poll_token);
     let args = [worker::d1::D1Type::Text(&poll_token_hash)];
@@ -10190,25 +10181,23 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
         .filter(|value| !value.is_empty());
 
     if let Some(raw_code) = submitted_code {
-        if let Ok(rate_limit_key) = rate_limit_key_from_env(&env) {
-            let subjects = [rate_limit_subject(
-                RateLimitPolicy {
-                    scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP,
-                    window_seconds: 15 * 60,
-                    max_attempts: 20,
-                },
-                ip.as_str(),
-            )];
-            if let Some(blocked) =
-                rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
-            {
-                return rate_limit_error_json(blocked.retry_after_seconds);
-            }
-            if let Some(blocked) =
-                rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
-            {
-                return rate_limit_error_json(blocked.retry_after_seconds);
-            }
+        let subjects = [rate_limit_subject(
+            RateLimitPolicy {
+                scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP,
+                window_seconds: 15 * 60,
+                max_attempts: 20,
+            },
+            ip.as_str(),
+        )];
+        if let Some(blocked) =
+            rate_limit_check_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
+        }
+        if let Some(blocked) =
+            rate_limit_increment_subjects(&db, &rate_limit_key, now, &subjects).await?
+        {
+            return rate_limit_error_json(blocked.retry_after_seconds);
         }
         let Some(expected_hash) = row.verification_code_hash.as_deref() else {
             invalidate_magic_link_poll_token(&db, &poll_token_hash).await?;
@@ -12358,14 +12347,23 @@ fn issuer_readiness(config: &ZerothServerConfig) -> ReadinessCheck {
 fn signing_readiness(env: &Env) -> ReadinessCheck {
     let key_id_configured =
         binding_value_from_env(env, "JWT_KEY_ID").is_some_and(|value| !value.trim().is_empty());
-    let private_key_configured = binding_value_from_env(env, "JWT_ES256_PRIVATE_KEY")
+    let Ok(algorithm) = signing_algorithm_from_env(env) else {
+        return ReadinessCheck {
+            configured: false,
+            notes: vec!["invalid_jwt_signing_alg"],
+        };
+    };
+    let private_key_configured = binding_value_from_env(env, algorithm.private_key_binding())
         .is_some_and(|value| !value.trim().is_empty());
     let mut notes = Vec::new();
     if !key_id_configured {
         notes.push("missing_jwt_key_id");
     }
     if !private_key_configured {
-        notes.push("missing_jwt_es256_private_key");
+        notes.push(match algorithm {
+            SigningAlgorithm::MlDsa44 => "missing_jwt_ml_dsa_44_private_key",
+            SigningAlgorithm::Es256 => "missing_jwt_es256_private_key",
+        });
     }
     let signing_material_valid =
         key_id_configured && private_key_configured && signing_material_from_env(env).is_ok();
@@ -13994,21 +13992,15 @@ async fn origin_allowed_by_any_client(
     db: &worker::d1::D1Database,
     origin: &str,
 ) -> worker::Result<bool> {
-    let args = [worker::d1::D1Type::Integer(CORS_ORIGIN_SCAN_LIMIT)];
-    let rows = db
-        .prepare(
-            "SELECT allowed_origins_json
-             FROM zeroth_clients
-             WHERE disabled_at IS NULL
-             ORDER BY id
-             LIMIT ?",
-        )
-        .bind_refs(&args)?
-        .all()
+    if origin.is_empty() || origin == "null" {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare(ACTIVE_ORIGIN_SQL)
+        .bind_refs(&[worker::d1::D1Type::Text(origin)])?
+        .first::<i32>(Some("allowed"))
         .await?
-        .results::<ClientOriginsRow>()?;
-
-    origin_allowed_in_client_origin_rows(&rows, origin).map_err(worker_error)
+        .is_some())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -17714,10 +17706,10 @@ fn signing_key_status_from_jwks(
         .collect::<Vec<_>>();
     SigningKeyStatusResponse {
         active_kid: active_kid.to_owned(),
-        algorithm: "ES256",
+        algorithm: jwks.keys.iter().find(|k| k.kid == active_kid).map(|k| k.alg.clone()).unwrap_or_default(),
         previous_kids,
         total_published_keys: jwks.keys.len(),
-        rotation_hint: "Run 'zeroth signing-key' to generate a new ES256 key, move the current public JWK into JWT_PREVIOUS_PUBLIC_JWKS_JSON, deploy, and remove the old key after the maximum token lifetime.",
+        rotation_hint: "Run 'zeroth signing-key' to generate a new signing key, move the current public JWK into JWT_PREVIOUS_PUBLIC_JWKS_JSON, deploy, and remove the old key after the maximum token lifetime.",
     }
 }
 
@@ -18765,28 +18757,7 @@ async fn profile_patch_from_request(
         ));
     }
 
-    if let Some(content_length) = request_header(request, "Content-Length").map_err(|error| {
-        ProfilePatchError::invalid_request(format!("could not read Content-Length header: {error}"))
-    })? {
-        let length = content_length
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| ProfilePatchError::invalid_request("Content-Length must be an integer"))?;
-        if length > PROFILE_PATCH_BODY_LIMIT {
-            return Err(ProfilePatchError::payload_too_large(
-                "profile patch JSON body is too large",
-            ));
-        }
-    }
-
-    let body = request.bytes().await.map_err(|error| {
-        ProfilePatchError::invalid_request(format!("could not read profile patch body: {error}"))
-    })?;
-    if body.len() > PROFILE_PATCH_BODY_LIMIT {
-        return Err(ProfilePatchError::payload_too_large(
-            "profile patch JSON body is too large",
-        ));
-    }
+    let body = read_bounded_request_bytes(request, PROFILE_PATCH_BODY_LIMIT).await?;
     let value = serde_json::from_slice::<serde_json::Value>(&body).map_err(|error| {
         ProfilePatchError::invalid_request(format!("invalid profile patch JSON: {error}"))
     })?;
@@ -18808,31 +18779,7 @@ async fn client_upsert_from_request(
         ));
     }
 
-    if let Some(content_length) = request_header(request, "Content-Length").map_err(|error| {
-        ClientManagementError::invalid_request(format!(
-            "could not read Content-Length header: {error}"
-        ))
-    })? {
-        let length = content_length.trim().parse::<usize>().map_err(|_| {
-            ClientManagementError::invalid_request("Content-Length must be an integer")
-        })?;
-        if length > CLIENT_MANAGEMENT_BODY_LIMIT {
-            return Err(ClientManagementError::payload_too_large(
-                "client management JSON body is too large",
-            ));
-        }
-    }
-
-    let body = request.bytes().await.map_err(|error| {
-        ClientManagementError::invalid_request(format!(
-            "could not read client management body: {error}"
-        ))
-    })?;
-    if body.len() > CLIENT_MANAGEMENT_BODY_LIMIT {
-        return Err(ClientManagementError::payload_too_large(
-            "client management JSON body is too large",
-        ));
-    }
+    let body = read_bounded_request_bytes(request, CLIENT_MANAGEMENT_BODY_LIMIT).await?;
     let value = serde_json::from_slice::<serde_json::Value>(&body).map_err(|error| {
         ClientManagementError::invalid_request(format!("invalid client JSON: {error}"))
     })?;
@@ -18854,31 +18801,7 @@ async fn admin_user_patch_from_request(
         ));
     }
 
-    if let Some(content_length) = request_header(request, "Content-Length").map_err(|error| {
-        ClientManagementError::invalid_request(format!(
-            "could not read Content-Length header: {error}"
-        ))
-    })? {
-        let length = content_length.trim().parse::<usize>().map_err(|_| {
-            ClientManagementError::invalid_request("Content-Length must be an integer")
-        })?;
-        if length > USER_MANAGEMENT_BODY_LIMIT {
-            return Err(ClientManagementError::payload_too_large(
-                "user management JSON body is too large",
-            ));
-        }
-    }
-
-    let body = request.bytes().await.map_err(|error| {
-        ClientManagementError::invalid_request(format!(
-            "could not read user management body: {error}"
-        ))
-    })?;
-    if body.len() > USER_MANAGEMENT_BODY_LIMIT {
-        return Err(ClientManagementError::payload_too_large(
-            "user management JSON body is too large",
-        ));
-    }
+    let body = read_bounded_request_bytes(request, USER_MANAGEMENT_BODY_LIMIT).await?;
     serde_json::from_slice::<AdminUserPatchRequest>(&body).map_err(|error| {
         ClientManagementError::invalid_request(format!("invalid user JSON: {error}"))
     })
@@ -19386,7 +19309,7 @@ fn bounded_session_expiry(auth_time: i32, requested_expiry: i32, context: &AuthC
 
 fn token_response(
     config: &ZerothServerConfig,
-    signing_key: &Es256SigningKey,
+    signing_key: &IssuerSigningKey,
     issue: &TokenIssue,
     refresh_token: Option<String>,
     now: i32,
@@ -19448,7 +19371,7 @@ fn verify_zeroth_access_token(
 ) -> Result<JwtClaims, String> {
     let claims = zeroth_oidc::verify_zeroth_token(
         token,
-        &zeroth_jwks_from_response(jwks),
+        jwks,
         &ZerothTokenValidation::issuer_token(
             config.issuer().issuer,
             ZerothTokenUse::Access,
@@ -19467,7 +19390,7 @@ fn verify_zeroth_id_token_hint(
 ) -> Result<JwtClaims, String> {
     let claims = zeroth_oidc::verify_zeroth_token(
         token,
-        &zeroth_jwks_from_response(jwks),
+        jwks,
         &ZerothTokenValidation::issuer_token(
             config.issuer().issuer,
             ZerothTokenUse::Id,
@@ -19476,24 +19399,6 @@ fn verify_zeroth_id_token_hint(
     )
     .map_err(|error| zeroth_token_error_description(error, Some("id")))?;
     jwt_claims_from_zeroth(claims)
-}
-
-fn zeroth_jwks_from_response(jwks: &JwksResponse) -> ZerothJwks {
-    ZerothJwks {
-        keys: jwks
-            .keys
-            .iter()
-            .map(|key| ZerothJwk {
-                kty: key.kty.clone(),
-                key_use: key.key_use.clone(),
-                kid: key.kid.clone(),
-                alg: key.alg.clone(),
-                crv: key.crv.clone(),
-                x: key.x.clone(),
-                y: key.y.clone(),
-            })
-            .collect(),
-    }
 }
 
 fn jwt_claims_from_zeroth(claims: ZerothJwtClaims) -> Result<JwtClaims, String> {
@@ -20624,17 +20529,47 @@ fn native_token_scope(scope: Option<&str>) -> Result<String, TokenExchangeError>
 fn native_provider_client_id(
     env: &Env,
     provider_id: &str,
+    relying_client: &str,
     requested_client_id: Option<&str>,
 ) -> Result<String, TokenExchangeError> {
+    if provider_id == well_known::GOOGLE {
+        let mapping = binding_value_from_env(env, "GOOGLE_NATIVE_AUDIENCES_JSON");
+        return native_google_audience(mapping.as_deref(), relying_client, requested_client_id);
+    }
     let configured = native_provider_client_ids_from_env(env, provider_id);
     native_provider_client_id_from_list(provider_id, &configured, requested_client_id)
+}
+
+fn native_google_audience(
+    mapping: Option<&str>,
+    relying_client: &str,
+    requested: Option<&str>,
+) -> Result<String, TokenExchangeError> {
+    let disabled =
+        || TokenExchangeError::invalid_grant("Google native exchange is disabled for this client");
+    let raw = mapping.ok_or_else(disabled)?;
+    let audiences: BTreeMap<String, Vec<String>> = serde_json::from_str(raw).map_err(|_| {
+        TokenExchangeError::invalid_grant("invalid Google native audience configuration")
+    })?;
+    let allowed = audiences
+        .get(relying_client)
+        .filter(|ids| !ids.is_empty())
+        .ok_or_else(disabled)?;
+    if allowed
+        .iter()
+        .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_graphic() && b != b'*'))
+    {
+        return Err(TokenExchangeError::invalid_grant(
+            "invalid Google native audience configuration",
+        ));
+    }
+    native_provider_client_id_from_list(well_known::GOOGLE, allowed, requested)
 }
 
 #[cfg(target_arch = "wasm32")]
 fn native_provider_client_ids_from_env(env: &Env, provider_id: &str) -> Vec<String> {
     let (native_binding, fallback_binding) = match provider_id {
         well_known::APPLE => ("APPLE_NATIVE_CLIENT_IDS", "APPLE_BUNDLE_ID"),
-        well_known::GOOGLE => ("GOOGLE_NATIVE_CLIENT_IDS", "GOOGLE_CLIENT_ID"),
         well_known::SPOTIFY => ("SPOTIFY_NATIVE_CLIENT_IDS", "SPOTIFY_CLIENT_ID"),
         _ => return Vec::new(),
     };
@@ -20684,7 +20619,7 @@ fn native_provider_client_id_from_list(
 fn native_provider_client_ids_binding(provider_id: &str) -> &'static str {
     match provider_id {
         well_known::APPLE => "APPLE_NATIVE_CLIENT_IDS",
-        well_known::GOOGLE => "GOOGLE_NATIVE_CLIENT_IDS",
+        well_known::GOOGLE => "GOOGLE_NATIVE_AUDIENCES_JSON",
         well_known::SPOTIFY => "SPOTIFY_NATIVE_CLIENT_IDS",
         _ => "PROVIDER_NATIVE_CLIENT_IDS",
     }
@@ -21099,17 +21034,56 @@ fn identities_response(identities: &[IdentityRow]) -> IdentitiesResponse {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn reject_oversized_content_length(request: &Request, limit: usize) -> Result<(), String> {
-    let content_length = request_header(request, "Content-Length")
-        .map_err(|error| format!("could not read Content-Length header: {error}"))?;
-    if let Some(length) = content_length {
-        if length
+enum BoundedBodyError {
+    TooLarge,
+    Invalid(String),
+}
+
+#[cfg(target_arch = "wasm32")]
+impl From<BoundedBodyError> for String {
+    fn from(error: BoundedBodyError) -> Self {
+        match error {
+            BoundedBodyError::TooLarge => "request body is too large".into(),
+            BoundedBodyError::Invalid(error) => error,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl From<BoundedBodyError> for ProfilePatchError {
+    fn from(error: BoundedBodyError) -> Self {
+        match error {
+            BoundedBodyError::TooLarge => Self::payload_too_large("request body is too large"),
+            BoundedBodyError::Invalid(error) => Self::invalid_request(error),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl From<BoundedBodyError> for ClientManagementError {
+    fn from(error: BoundedBodyError) -> Self {
+        match error {
+            BoundedBodyError::TooLarge => Self::payload_too_large("request body is too large"),
+            BoundedBodyError::Invalid(error) => Self::invalid_request(error),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn reject_oversized_content_length(
+    request: &Request,
+    limit: usize,
+) -> Result<(), BoundedBodyError> {
+    let length = request_header(request, "Content-Length").map_err(|error| {
+        BoundedBodyError::Invalid(format!("could not read Content-Length header: {error}"))
+    })?;
+    if let Some(length) = length {
+        let length = length
             .trim()
-            .parse::<usize>()
-            .map(|length| length > limit)
-            .unwrap_or(false)
-        {
-            return Err("request body is too large".to_owned());
+            .parse::<u64>()
+            .map_err(|_| BoundedBodyError::Invalid("Content-Length must be an integer".into()))?;
+        if length > limit as u64 {
+            return Err(BoundedBodyError::TooLarge);
         }
     }
     Ok(())
@@ -21119,17 +21093,19 @@ fn reject_oversized_content_length(request: &Request, limit: usize) -> Result<()
 async fn read_bounded_request_bytes(
     request: &mut Request,
     limit: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, BoundedBodyError> {
     use futures_util::StreamExt;
     reject_oversized_content_length(request, limit)?;
-    let mut stream = request
-        .stream()
-        .map_err(|error| format!("could not read request body stream: {error}"))?;
+    let mut stream = request.stream().map_err(|error| {
+        BoundedBodyError::Invalid(format!("could not read request body stream: {error}"))
+    })?;
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("could not read request body chunk: {error}"))?;
+        let chunk = chunk.map_err(|error| {
+            BoundedBodyError::Invalid(format!("could not read request body chunk: {error}"))
+        })?;
         if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err(format!("request body exceeds {limit} bytes"));
+            return Err(BoundedBodyError::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -24182,23 +24158,6 @@ fn origin_allowed(allowed_origins: &[String], origin: &str) -> bool {
         .any(|allowed_origin| allowed_origin == origin)
 }
 
-fn origin_allowed_in_client_origin_rows(
-    rows: &[ClientOriginsRow],
-    origin: &str,
-) -> Result<bool, String> {
-    for row in rows {
-        if !row.allowed_origins_json.contains(origin) {
-            continue;
-        }
-        let allowed_origins =
-            parse_string_array_json(&row.allowed_origins_json, "allowed_origins_json")?;
-        if origin_allowed(&allowed_origins, origin) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn active_client_allowed_origins_from_client(
     client: Option<Client>,
 ) -> Result<Vec<String>, String> {
@@ -24540,9 +24499,9 @@ fn user_token_roles(user: &UserTokenClaimsRow) -> Vec<String> {
     roles
 }
 
-fn sign_jwt<T: Serialize>(signing_key: &Es256SigningKey, claims: &T) -> Result<String, String> {
+fn sign_jwt<T: Serialize>(signing_key: &IssuerSigningKey, claims: &T) -> Result<String, String> {
     let header = JwtHeader {
-        alg: "ES256",
+        alg: signing_key.key.algorithm().name(),
         kid: signing_key.kid.clone(),
         typ: "JWT",
     };
@@ -24551,12 +24510,9 @@ fn sign_jwt<T: Serialize>(signing_key: &Es256SigningKey, claims: &T) -> Result<S
         jwt_json_segment(&header)?,
         jwt_json_segment(claims)?
     );
-    let signature: Signature = signing_key.signing_key.sign(signing_input.as_bytes());
+    let signature = signing_key.key.sign(signing_input.as_bytes())?;
 
-    Ok(format!(
-        "{signing_input}.{}",
-        URL_SAFE_NO_PAD.encode(signature.to_bytes())
-    ))
+    Ok(format!("{signing_input}.{signature}"))
 }
 
 fn apple_client_secret_from_config(
@@ -24607,19 +24563,20 @@ fn jwt_json_segment<T: Serialize>(value: &T) -> Result<String, String> {
 }
 
 fn jwks_response(
-    signing_key: &Es256SigningKey,
+    signing_key: &IssuerSigningKey,
     previous_public_jwks_json: Option<&str>,
 ) -> Result<JwksResponse, String> {
-    let active_key = es256_public_jwk(signing_key)?;
-    let mut seen_kids = vec![active_key.kid.clone()];
+    let active_key = signing_key.key.public_jwk(&signing_key.kid);
     let mut keys = vec![active_key];
 
     if let Some(previous_public_jwks_json) = previous_public_jwks_json {
         for key in parse_previous_public_jwks(previous_public_jwks_json)? {
-            if seen_kids.iter().any(|kid| kid == &key.kid) {
+            if let Some(existing) = keys.iter().find(|existing| existing.kid == key.kid) {
+                if existing != &key {
+                    return Err("distinct signing keys require distinct key IDs".into());
+                }
                 continue;
             }
-            seen_kids.push(key.kid.clone());
             keys.push(key);
         }
     }
@@ -24627,96 +24584,41 @@ fn jwks_response(
     Ok(JwksResponse { keys })
 }
 
-fn es256_public_jwk(signing_key: &Es256SigningKey) -> Result<JwkKey, String> {
-    let verifying_key = signing_key.signing_key.verifying_key();
-    let point = verifying_key.to_sec1_point(false);
-    let x = point
-        .x()
-        .ok_or_else(|| "ES256 public key is missing x coordinate".to_owned())?;
-    let y = point
-        .y()
-        .ok_or_else(|| "ES256 public key is missing y coordinate".to_owned())?;
-
-    Ok(JwkKey {
-        kty: "EC".to_owned(),
-        key_use: "sig".to_owned(),
-        kid: signing_key.kid.clone(),
-        alg: "ES256".to_owned(),
-        crv: "P-256".to_owned(),
-        x: URL_SAFE_NO_PAD.encode(x),
-        y: URL_SAFE_NO_PAD.encode(y),
-    })
-}
-
 fn parse_previous_public_jwks(value: &str) -> Result<Vec<JwkKey>, String> {
-    let jwks = serde_json::from_str::<JwksResponse>(value)
+    let jwks = serde_json::from_str::<zeroth_machine::ServiceJwks>(value)
         .map_err(|error| format!("invalid JWT_PREVIOUS_PUBLIC_JWKS_JSON JWKS JSON: {error}"))?;
     for key in &jwks.keys {
-        validate_previous_public_jwk(key)?;
+        key.verifying_key()?;
     }
     Ok(jwks.keys)
 }
 
-fn validate_previous_public_jwk(key: &JwkKey) -> Result<(), String> {
-    validate_es256_public_jwk(key, "JWT_PREVIOUS_PUBLIC_JWKS_JSON")
-}
-
-fn validate_es256_public_jwk(key: &JwkKey, source: &str) -> Result<(), String> {
-    if key.kty != "EC" {
-        return Err(format!("{source} only supports EC keys"));
-    }
-    if key.key_use != "sig" {
-        return Err(format!("{source} keys must have use=sig"));
-    }
-    if key.alg != "ES256" {
-        return Err(format!("{source} keys must have alg=ES256"));
-    }
-    if key.crv != "P-256" {
-        return Err(format!("{source} keys must have crv=P-256"));
-    }
-    if key.kid.trim().is_empty() {
-        return Err(format!("{source} keys must include kid"));
-    }
-    decode_public_jwk_coordinate(&key.x, "x", source)?;
-    decode_public_jwk_coordinate(&key.y, "y", source)?;
-    Ok(())
-}
-
-fn decode_public_jwk_coordinate(
-    value: &str,
-    field_name: &str,
-    source: &str,
-) -> Result<Vec<u8>, String> {
-    URL_SAFE_NO_PAD
-        .decode(value)
-        .or_else(|_| URL_SAFE.decode(value))
-        .map_err(|error| format!("{source} key {field_name} must be base64url: {error}"))
-        .and_then(|bytes| {
-            if bytes.len() == 32 {
-                Ok(bytes)
-            } else {
-                Err(format!("{source} key {field_name} must decode to 32 bytes"))
-            }
-        })
+#[cfg(target_arch = "wasm32")]
+fn signing_algorithm_from_env(env: &Env) -> worker::Result<SigningAlgorithm> {
+    env_string(env, "JWT_SIGNING_ALG")
+        .as_deref()
+        .map(SigningAlgorithm::parse)
+        .transpose()
+        .map(|alg| alg.unwrap_or_default())
+        .map_err(|e| worker_error(e.into()))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn signing_key_from_env(env: &Env) -> worker::Result<Es256SigningKey> {
-    Ok(signing_material_from_env(env)?.signing_key)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn signing_material_from_env(env: &Env) -> worker::Result<CachedSigningMaterial> {
-    let kid =
-        binding_value_from_env(env, "JWT_KEY_ID").unwrap_or_else(|| "zeroth-es256-1".to_owned());
-    let private_key = binding_value_from_env(env, "JWT_ES256_PRIVATE_KEY")
-        .ok_or_else(|| worker::Error::RustError("missing JWT_ES256_PRIVATE_KEY".to_owned()))?;
+fn signing_material_from_env(env: &Env) -> worker::Result<Rc<CachedSigningMaterial>> {
+    let algorithm = signing_algorithm_from_env(env)?;
+    let kid = binding_value_from_env(env, "JWT_KEY_ID")
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| worker_error("missing JWT_KEY_ID".into()))?;
+    let binding = algorithm.private_key_binding();
+    let private_key = binding_value_from_env(env, binding)
+        .ok_or_else(|| worker_error(format!("missing {binding}")))?;
     let previous_public_jwks = binding_value_from_env(env, "JWT_PREVIOUS_PUBLIC_JWKS_JSON")
         .filter(|value| !value.trim().is_empty());
 
     SIGNING_MATERIAL_CACHE.with(|cache| {
         if let Some(material) = cache.borrow().as_ref() {
-            if material.kid == kid
+            if material.signing_key.key.algorithm() == algorithm
+                && material.signing_key.kid == kid
                 && material.private_key == private_key
                 && material.previous_public_jwks == previous_public_jwks
             {
@@ -24724,32 +24626,31 @@ fn signing_material_from_env(env: &Env) -> worker::Result<CachedSigningMaterial>
             }
         }
 
-        let signing_key =
-            es256_signing_key_from_config(kid.clone(), &private_key).map_err(worker_error)?;
+        let signing_key = IssuerSigningKey {
+            kid: kid.clone(),
+            key: signing_key_from_config(algorithm, &private_key).map_err(worker_error)?,
+        };
         let jwks =
             jwks_response(&signing_key, previous_public_jwks.as_deref()).map_err(worker_error)?;
-        let material = CachedSigningMaterial {
-            kid,
+        let material = Rc::new(CachedSigningMaterial {
             private_key,
             previous_public_jwks,
             signing_key,
             jwks,
-        };
+        });
         *cache.borrow_mut() = Some(material.clone());
         Ok(material)
     })
 }
 
+#[cfg(test)]
 fn es256_signing_key_from_config(
     kid: impl Into<String>,
     private_key: &str,
-) -> Result<Es256SigningKey, String> {
-    let scalar = es256_private_scalar_from_config(private_key)?;
-    let signing_key = SigningKey::from_slice(&scalar)
-        .map_err(|error| format!("invalid ES256 private key: {error}"))?;
-    Ok(Es256SigningKey {
+) -> Result<IssuerSigningKey, String> {
+    Ok(IssuerSigningKey {
         kid: kid.into(),
-        signing_key,
+        key: signing_key_from_config(SigningAlgorithm::Es256, private_key)?,
     })
 }
 
@@ -24766,7 +24667,10 @@ fn hex_to_bytes_with_context(value: &str, field_name: &str) -> Result<Vec<u8>, S
     Ok(bytes)
 }
 
-fn discovery_response(config: &ZerothServerConfig) -> DiscoveryResponse {
+fn discovery_response(
+    config: &ZerothServerConfig,
+    algorithm: SigningAlgorithm,
+) -> DiscoveryResponse {
     let issuer = config.issuer();
     let revocation_endpoint = format!("{}/oauth/revoke", issuer.issuer);
     let introspection_endpoint = format!("{}/oauth/introspect", issuer.issuer);
@@ -24808,7 +24712,7 @@ fn discovery_response(config: &ZerothServerConfig) -> DiscoveryResponse {
             "client_secret_post",
             "client_secret_basic",
         ],
-        id_token_signing_alg_values_supported: vec!["ES256"],
+        id_token_signing_alg_values_supported: vec![algorithm.name()],
         subject_types_supported: vec!["public"],
         claims_supported: vec![
             "sub",
@@ -25758,6 +25662,15 @@ fn with_retry_after_header(
         .headers()
         .set("Retry-After", &retry_after_seconds.max(1).to_string())?;
     Ok(response)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn rate_limit_unavailable_json() -> worker::Result<Response> {
+    oauth_error_json(
+        "temporarily_unavailable",
+        "rate limiting is unavailable",
+        503,
+    )
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -27258,7 +27171,7 @@ mod tests {
             ..ZerothServerConfig::default()
         };
 
-        let discovery = discovery_response(&config);
+        let discovery = discovery_response(&config, SigningAlgorithm::default());
         assert_eq!(discovery.issuer, "https://id.example.com");
         assert_eq!(
             discovery.authorization_endpoint,
@@ -27293,7 +27206,7 @@ mod tests {
         assert!(discovery.prompt_values_supported.contains(&"login"));
         assert!(discovery
             .id_token_signing_alg_values_supported
-            .contains(&"ES256"));
+            .contains(&"ML-DSA-44"));
         assert!(discovery.claims_supported.contains(&"email"));
         assert!(discovery.claims_supported.contains(&"email_verified"));
         assert!(discovery.claims_supported.contains(&"name"));
@@ -28369,7 +28282,8 @@ mod tests {
             ..ZerothServerConfig::default()
         };
 
-        let value = serde_json::to_value(discovery_response(&config)).unwrap();
+        let value =
+            serde_json::to_value(discovery_response(&config, SigningAlgorithm::default())).unwrap();
 
         assert!(value.get("authorization_endpoint").is_some());
         assert!(value.get("revocation_endpoint").is_some());
@@ -30252,22 +30166,28 @@ mod tests {
     }
 
     #[test]
-    fn native_google_client_id_selects_allowed_audience() {
-        let configured = vec!["google-ios-client".to_owned()];
-
+    fn native_google_audiences_are_bound_to_the_registered_relying_client() {
+        let config = Some(r#"{"ios":["google-ios"],"desktop":["google-mac","google-win"]}"#);
         assert_eq!(
-            native_provider_client_id_from_list(well_known::GOOGLE, &configured, None).unwrap(),
-            "google-ios-client"
+            native_google_audience(config, "ios", None).unwrap(),
+            "google-ios"
         );
         assert_eq!(
-            native_provider_client_id_from_list(
-                well_known::GOOGLE,
-                &configured,
-                Some("google-ios-client")
-            )
-            .unwrap(),
-            "google-ios-client"
+            native_google_audience(config, "desktop", Some("google-win")).unwrap(),
+            "google-win"
         );
+        assert!(native_google_audience(config, "ios", Some("google-mac")).is_err());
+        assert!(native_google_audience(config, "desktop", None).is_err());
+        assert!(native_google_audience(config, "IOS", Some("google-ios")).is_err());
+        for invalid in [
+            None,
+            Some("invalid"),
+            Some("{}"),
+            Some(r#"{"ios":[]}"#),
+            Some(r#"{"ios":["*"]}"#),
+        ] {
+            assert!(native_google_audience(invalid, "ios", None).is_err());
+        }
     }
 
     #[test]
@@ -31032,6 +30952,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_rotation_keys_verify_both_generations_of_access_and_id_tokens() {
+        let config = ZerothServerConfig::default();
+        let issue = TokenIssue::from_auth_code(&valid_auth_code_row("challenge".into()));
+        let legacy = test_signing_key();
+        let seed = format!("ml-dsa-44:{}", URL_SAFE_NO_PAD.encode([5; 32]));
+        let pq = IssuerSigningKey {
+            kid: "issuer-pq".into(),
+            key: signing_key_from_config(SigningAlgorithm::default(), &seed).unwrap(),
+        };
+        let legacy_json = serde_json::to_string(&jwks_response(&legacy, None).unwrap()).unwrap();
+        let keys = jwks_response(&pq, Some(&legacy_json)).unwrap();
+        let now = 1_780_000_000;
+        for signer in [&legacy, &pq] {
+            let response = token_response(&config, signer, &issue, None, now).unwrap();
+            verify_zeroth_access_token(&response.access_token, &config, &keys, now).unwrap();
+            verify_zeroth_id_token_hint(&response.id_token, &config, &keys, now).unwrap();
+        }
+        let mut wrong_alg = keys.clone();
+        wrong_alg.keys[0].alg = "ES256".into();
+        let response = token_response(&config, &pq, &issue, None, now).unwrap();
+        assert!(
+            verify_zeroth_access_token(&response.access_token, &config, &wrong_alg, now).is_err()
+        );
+        let mut tampered = response.access_token.into_bytes();
+        let first_signature_byte = tampered.iter().rposition(|b| *b == b'.').unwrap() + 1;
+        tampered[first_signature_byte] = if tampered[first_signature_byte] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        assert!(verify_zeroth_access_token(
+            std::str::from_utf8(&tampered).unwrap(),
+            &config,
+            &keys,
+            now
+        )
+        .is_err());
+        let reused_id = IssuerSigningKey {
+            kid: legacy.kid.clone(),
+            ..pq
+        };
+        assert!(jwks_response(&reused_id, Some(&legacy_json)).is_err());
+        let mut private = serde_json::to_value(&keys).unwrap();
+        private["keys"][0]["priv"] = serde_json::json!("private");
+        assert!(parse_previous_public_jwks(&private.to_string()).is_err());
+    }
+
+    #[test]
     fn jwks_response_includes_previous_public_keys_for_rotation() {
         let active_signing_key = test_signing_key();
         let previous_signing_key = es256_signing_key_from_config(
@@ -31164,7 +31132,7 @@ mod tests {
 
     #[test]
     fn apple_client_secret_signs_expected_claims() {
-        let signing_key = test_signing_key();
+        let signing_key = SigningKey::from_slice(&[1; 32]).unwrap();
         let config = AppleClientSecretConfig {
             team_id: "TEAM12345".to_owned(),
             key_id: "KEY12345".to_owned(),
@@ -31174,7 +31142,7 @@ mod tests {
         };
 
         let jwt = apple_client_secret_from_signing_key(
-            &signing_key.signing_key,
+            &signing_key,
             &config,
             1_780_000_000,
             1_780_003_600,
@@ -31198,9 +31166,8 @@ mod tests {
 
     #[test]
     fn apple_client_secret_from_config_accepts_pkcs8_pem() {
-        let signing_key = test_signing_key();
+        let signing_key = SigningKey::from_slice(&[1; 32]).unwrap();
         let private_key_pem = signing_key
-            .signing_key
             .to_pkcs8_pem(LineEnding::LF)
             .unwrap()
             .to_string();
@@ -32862,18 +32829,41 @@ mod tests {
     }
 
     #[test]
-    fn origin_allowed_in_client_origin_rows_reads_registered_origins() {
-        let rows = vec![
-            ClientOriginsRow {
-                allowed_origins_json: "[]".to_owned(),
-            },
-            ClientOriginsRow {
-                allowed_origins_json: r#"["https://app.example.com"]"#.to_owned(),
-            },
-        ];
-
-        assert!(origin_allowed_in_client_origin_rows(&rows, "https://app.example.com").unwrap());
-        assert!(!origin_allowed_in_client_origin_rows(&rows, "https://other.example.com").unwrap());
+    fn origin_lookup_includes_later_clients_and_tracks_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in zeroth_storage::migrations::ALL {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 300)
+            INSERT INTO zeroth_clients (id,name,created_at,updated_at,redirect_uris_json,allowed_origins_json)
+            SELECT printf('app-%03d', n), 'app', 1, 1, '[]', json_array(printf('https://app-%03d.example', n)) FROM ids;").unwrap();
+        let allowed = |origin: &str| {
+            conn.prepare(ACTIVE_ORIGIN_SQL)
+                .unwrap()
+                .exists([origin])
+                .unwrap()
+        };
+        let origin = "https://app-300.example";
+        assert!(allowed(origin));
+        assert!(!allowed("https://app-300.example.invalid"));
+        conn.execute(
+            "UPDATE zeroth_clients SET disabled_at=1 WHERE id='app-300'",
+            [],
+        )
+        .unwrap();
+        assert!(!allowed(origin));
+        conn.execute(
+            "UPDATE zeroth_clients SET disabled_at=NULL WHERE id='app-300'",
+            [],
+        )
+        .unwrap();
+        assert!(allowed(origin));
+        conn.execute(
+            "UPDATE zeroth_clients SET allowed_origins_json='[]' WHERE id='app-300'",
+            [],
+        )
+        .unwrap();
+        assert!(!allowed(origin));
     }
 
     #[test]
@@ -33596,18 +33586,21 @@ mod tests {
 
     #[test]
     fn issuer_accepts_the_same_p256_key_in_pem_formats() {
-        let key = test_signing_key().signing_key;
+        let key = SigningKey::from_slice(&[1; 32]).unwrap();
         let secret = p256::SecretKey::from_slice(&key.to_bytes()).unwrap();
         let pkcs8 = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let sec1 = secret.to_sec1_pem(LineEnding::LF).unwrap();
         for pem in [pkcs8.as_str(), sec1.as_str(), &pkcs8.replace('\n', "\\n")] {
             let decoded = es256_signing_key_from_config("test", pem).unwrap();
-            assert_eq!(decoded.signing_key.verifying_key(), key.verifying_key());
+            assert_eq!(
+                decoded.key.public_jwk("test"),
+                JwtSigningKey::Es256(key.clone()).public_jwk("test")
+            );
         }
         assert!(es256_signing_key_from_config("test", "-----BEGIN PUBLIC KEY-----").is_err());
     }
 
-    fn test_signing_key() -> Es256SigningKey {
+    fn test_signing_key() -> IssuerSigningKey {
         es256_signing_key_from_config(
             "test-key",
             "0000000000000000000000000000000000000000000000000000000000000001",
@@ -34131,6 +34124,7 @@ mod tests {
         let jwks = JwksResponse {
             keys: vec![
                 JwkKey {
+                    public_key: None,
                     kty: "EC".to_owned(),
                     crv: "P-256".to_owned(),
                     alg: "ES256".to_owned(),
@@ -34140,6 +34134,7 @@ mod tests {
                     y: "y1".to_owned(),
                 },
                 JwkKey {
+                    public_key: None,
                     kty: "EC".to_owned(),
                     crv: "P-256".to_owned(),
                     alg: "ES256".to_owned(),

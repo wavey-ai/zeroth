@@ -754,7 +754,7 @@
     const previous = Array.isArray(keys.previousKids) && keys.previousKids.length > 0
       ? keys.previousKids.join(", ")
       : "None (single active key)";
-    setText(container, `Active key: ${keys.activeKid} (${keys.algorithm || "ES256"}) · Published keys: ${keys.totalPublishedKeys || 1}`, "zeroth-row-meta zeroth-code");
+    setText(container, `Active key: ${keys.activeKid} (${keys.algorithm || "unknown"}) · Published keys: ${keys.totalPublishedKeys || 1}`, "zeroth-row-meta zeroth-code");
     setText(container, `Previous verification keys: ${previous}`, "zeroth-row-meta zeroth-code");
     if (keys.rotationHint) {
       setText(container, keys.rotationHint, "zeroth-row-meta");
@@ -1408,23 +1408,28 @@
       throw new Error("Enter a public JWKS JSON object. Never paste a private key.");
     }
     const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
-    if (!isObject(jwks) || Object.keys(jwks).some((key) => key !== "keys") || !Array.isArray(jwks.keys) || jwks.keys.length < 1 || jwks.keys.length > 8) throw new Error("Public JWKS must contain a keys array with 1–8 public ES256 keys.");
-    const allowed = new Set(["kty", "crv", "alg", "use", "kid", "x", "y"]);
-    const privateFields = new Set(["d", "p", "q", "dp", "dq", "qi", "oth", "k"]);
+    if (!isObject(jwks) || Object.keys(jwks).some((key) => key !== "keys") || !Array.isArray(jwks.keys) || jwks.keys.length < 1 || jwks.keys.length > 8) throw new Error("Public JWKS must contain a keys array with 1–8 public signing keys.");
+    const common = ["kty", "alg", "use", "kid"];
+    const privateFields = new Set(["priv", "d", "p", "q", "dp", "dq", "qi", "oth", "k"]);
     const ids = new Set();
     for (const key of jwks.keys) {
       if (isObject(key) && Object.keys(key).some((field) => privateFields.has(field))) {
         serviceForm.elements.publicJwks.value = "";
         throw new Error("Private key material was removed from this form and was not submitted. Register public keys only.");
       }
-      if (!isObject(key) || Object.keys(key).some((field) => !allowed.has(field)) || key.kty !== "EC" || key.crv !== "P-256" || key.alg !== "ES256" || key.use !== "sig") throw new Error("Each public key requires kty EC, crv P-256, alg ES256, use sig, kid, x and y. Additional fields are not accepted.");
+      if (!isObject(key) || key.use !== "sig") throw new Error("Register public signing keys with use=sig.");
+      const pq = key.kty === "AKP" && key.alg === "ML-DSA-44";
+      const ec = key.kty === "EC" && key.alg === "ES256" && key.crv === "P-256";
+      const allowed = new Set([...common, ...(pq ? ["pub"] : ["crv", "x", "y"])]);
+      if ((!pq && !ec) || Object.keys(key).some(field => !allowed.has(field))) throw new Error("Use an ML-DSA-44 AKP key or an ES256 P-256 key with public fields only.");
       if (typeof key.kid !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(key.kid) || ids.has(key.kid)) throw new Error("Use distinct key IDs (kid), up to 128 ASCII letters, numbers, dots, colons, underscores or dashes.");
       ids.add(key.kid);
-      for (const name of ["x", "y"]) {
+      for (const name of pq ? ["pub"] : ["x", "y"]) {
         const value = key[name];
-        if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) throw new Error("P-256 public key coordinates must be unpadded base64url for 32 bytes.");
+        const size = pq ? 1312 : 32;
+        if (typeof value !== "string" || value.length !== Math.ceil(size * 4 / 3) || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error(`Invalid public key field ${name}.`);
         const decoded = base64urlToBuffer(value);
-        if (decoded.byteLength !== 32 || bufferToBase64url(decoded) !== value) throw new Error("P-256 public key coordinates must use canonical base64url.");
+        if (decoded.byteLength !== size || bufferToBase64url(decoded) !== value) throw new Error(`Public key field ${name} must use canonical base64url.`);
       }
     }
     return jwks;

@@ -32,18 +32,21 @@ browser login URLs that omit `client_id`, for example `/login?return_to=...`.
 `APPLE_APP_SITE_ASSOCIATION_JSON` optionally serves the public Apple App Site
 Association payload at `/.well-known/apple-app-site-association`.
 
-`ADMIN_TOKEN` or `ADMIN_TOKEN_SHA256` enables the minimal management APIs and
-schema bootstrap endpoint. `ADMIN_TOKEN` is the plaintext bearer token stored as
-a Wrangler secret. `ADMIN_TOKEN_SHA256` is the SHA-256 hex digest of that token,
-optionally prefixed with `sha256:`. If both are present, the hash setting wins.
+`ADMIN_TOKEN_SHA256` holds the SHA-256 hex digest of the bootstrap bearer token,
+optionally prefixed with `sha256:`. Setting the plaintext `ADMIN_TOKEN` Worker
+binding causes bootstrap authentication to fail.
 After the first admin user has logged in through Zeroth, `ADMIN_USER_IDS` and
 `ADMIN_EMAILS` can allow that first-party browser session to call the same admin
 APIs. `ADMIN_EMAILS` only matches verified primary emails.
 
 `POST /__zeroth/db/ensure` creates the generic migration ledger. It applies
 embedded migrations not recorded in `zeroth_schema_migrations`. It repairs
-compatibility columns from `zeroth-storage` when the request has
-`Authorization: Bearer <ADMIN_TOKEN>`. The JSON response reports
+compatibility columns from `zeroth-storage`. On a fresh D1 database, leave
+`ADMIN_USER_IDS` and `ADMIN_EMAILS` unset and call this endpoint with the
+bootstrap bearer token. This creates the schema, including the client-origin
+index, before the first user signs in. Configure any admin allowlist after
+this step. Once an administrator is active, use an authenticated admin
+session with its CSRF token. The JSON response reports
 `migrationsApplied` and `migrationsSkipped`. Registered clients live in
 `zeroth_clients`. `/authorize` will not redirect to an upstream provider until
 the `client_id` and `redirect_uri` match a non-disabled row.
@@ -59,8 +62,8 @@ cargo run -p zeroth-cli -- schema --only compatibility --format lines
 The CLI also validates locally supplied secret material without printing it:
 
 ```sh
-printf "%s" "$JWT_ES256_PRIVATE_KEY" \
-  | cargo run -p zeroth-cli -- validate-secret es256-private-key
+printf "%s" "$JWT_ML_DSA_44_PRIVATE_KEY" \
+  | cargo run -p zeroth-cli -- validate-secret ml-dsa-44-private-key
 printf "%s" "$APPLE_PRIVATE_KEY" \
   | cargo run -p zeroth-cli -- validate-secret apple-private-key
 printf "%s" "$JWT_PREVIOUS_PUBLIC_JWKS_JSON" \
@@ -188,7 +191,7 @@ treated as unconfigured so local templates cannot accidentally pass a live
 readiness check. It also reports Apple App Site Association JSON status without
 making that optional file block readiness.
 
-`POST /tokens` and `POST /api/tokens` mint a short-lived ES256 bearer token for
+`POST /tokens` and `POST /api/tokens` mint a short-lived signed bearer token for
 the signed-in browser session's registered client. The request must come from an
 allowed browser origin, must include `X-Zeroth-Token-Purpose:
 yl-record-issuer`, and returns:
@@ -202,7 +205,7 @@ yl-record-issuer`, and returns:
 ```
 
 The client must have `issuer_token_audience` configured in Zeroth. The token is
-signed with Zeroth's active ES256 key, uses the configured issuer, and is
+signed with Zeroth's active issuer key, uses the configured issuer, and is
 intended for immediate use by the downstream `yl-record-issuer` worker. The
 browser-readable `zeroth` profile cookie is not authentication and is not used
 to mint this token.
@@ -301,6 +304,10 @@ Browser calls use `allowed_origins_json` for CORS. Zeroth answers preflight for:
 The `Origin` must exactly match an allowed origin for a non-disabled registered
 client.
 
+Schema initialization creates the origin index. Registering a client, changing
+its origins, disabling it, re-enabling it, or deleting it updates the index
+in the same database transaction.
+
 ## Secrets
 
 Provider secrets should be configured with Wrangler secrets:
@@ -312,10 +319,12 @@ wrangler secret put APPLE_CLIENT_ID
 wrangler secret put APPLE_CLIENT_SECRET # or APPLE_TEAM_ID/APPLE_KEY_ID/APPLE_PRIVATE_KEY
 wrangler secret put SPOTIFY_CLIENT_ID
 wrangler secret put SPOTIFY_CLIENT_SECRET
-wrangler secret put JWT_ES256_PRIVATE_KEY
+wrangler secret put JWT_ML_DSA_44_PRIVATE_KEY
+# Set JWT_KEY_ID as a Worker variable or secret.
 wrangler secret put JWT_KEY_ID
 wrangler secret put JWT_PREVIOUS_PUBLIC_JWKS_JSON # optional rotation-only public JWKS
-wrangler secret put ADMIN_TOKEN # or ADMIN_TOKEN_SHA256
+wrangler secret put ADMIN_TOKEN_SHA256
+wrangler secret put RATE_LIMIT_KEY
 wrangler secret put ADMIN_USER_IDS # optional first-party admin session allowlist
 wrangler secret put ADMIN_EMAILS # optional verified primary-email allowlist
 wrangler secret put APPLE_APP_SITE_ASSOCIATION_JSON # optional public AASA payload
@@ -325,10 +334,14 @@ wrangler secret put MAILCHANNELS_API_KEY # optional for MAGIC_LINK_DELIVERY=mail
 ```
 
 Non-secret deployment vars include `PUBLIC_BASE_URL`, `SESSION_COOKIE_NAME`,
-`TX_COOKIE_NAME`, `APPLE_NATIVE_CLIENT_IDS`, `GOOGLE_NATIVE_CLIENT_IDS`,
+`TX_COOKIE_NAME`, `APPLE_NATIVE_CLIENT_IDS`, `GOOGLE_NATIVE_AUDIENCES_JSON`,
 `MAGIC_LINK_FROM`, optional
 `MAGIC_LINK_DELIVERY`, optional `MAGIC_LINK_WEBHOOK_URL`, and optional
 `SESSION_COOKIE_DOMAIN`.
+
+`RATE_LIMIT_KEY` holds a 32-byte secret encoded as unpadded base64url. A missing
+or invalid value returns HTTP 503 from token revocation, token introspection,
+and both magic-link polling endpoints.
 
 Leave `SESSION_COOKIE_DOMAIN` unset for a host-only Zeroth session cookie. Set it
 to a parent domain such as `.example.com` when one registrable domain owns
@@ -337,8 +350,21 @@ subdomains. Unrelated domains still need OIDC redirects and app-local sessions.
 
 `APPLE_NATIVE_CLIENT_IDS` lists Apple app Bundle IDs that Zeroth can accept for
 native Sign in with Apple. For example, use `ai.wavey.id`.
-`GOOGLE_NATIVE_CLIENT_IDS` allowlists Google
-native OAuth client IDs whose ID-token `aud` values Zeroth may accept.
+
+Set `GOOGLE_NATIVE_AUDIENCES_JSON` to bind each registered Zeroth client ID to
+its accepted Google ID-token audiences. For example:
+
+```json
+{"wavey-ios":["ios-id.apps.googleusercontent.com"],"wavey-desktop":["desktop-id.apps.googleusercontent.com"]}
+```
+
+Configure the map when registering an app that uses native Google login.
+A missing mapping or an empty audience array disables native Google
+exchange for that relying client. With multiple audiences for a client, the
+request must select one with `provider_client_id`. The Worker verifies the
+signed Google token against that audience. Hosted Google login uses its existing
+provider configuration.
+
 Native Spotify access-token exchange is rejected. Spotify's profile endpoint
 proves the user associated with a token, but does not identify the OAuth client
 that received it. A caller-supplied `provider_client_id` cannot supply that proof.
@@ -421,23 +447,34 @@ cargo run -p zeroth-cli -- apple-client-secret \
   --private-key "$APPLE_PRIVATE_KEY_PATH"
 ```
 
-For Zeroth-owned tokens, `JWT_ES256_PRIVATE_KEY` is a 32-byte P-256 private
-scalar encoded as base64url, base64, hex, or a private JWK with `d`.
-`JWT_KEY_ID` is published in `/.well-known/jwks.json`. Generate a fresh issuer
-signing key locally with:
+### Issuer signing and rotation
+
+`JWT_SIGNING_ALG` defaults to `ML-DSA-44`. Configure a distinct `JWT_KEY_ID`
+and store `JWT_ML_DSA_44_PRIVATE_KEY` as a Worker secret. The CLI encodes a
+fresh 32-byte seed as `ml-dsa-44:` followed by unpadded base64url. The Worker
+fails closed if the selected key is missing or invalid. Discovery reports the
+active issuer algorithm.
 
 ```sh
-cargo run -p zeroth-cli -- signing-key --kid zeroth-es256-1
+umask 077
+cargo run -p zeroth-cli -- signing-key --kid issuer-pq-1 --format json > /secure/issuer-pq-1.json
+jq -r .jwt_ml_dsa_44_private_key /secure/issuer-pq-1.json | wrangler secret put JWT_ML_DSA_44_PRIVATE_KEY
 ```
 
-Use `--format json` when you want to retain the public JWKS record alongside the
-secret value for future rotation notes.
-`JWT_PREVIOUS_PUBLIC_JWKS_JSON` optionally publishes retired ES256 public keys
-alongside the active key during signing-key rotation. It must be a JWKS object
-with public `EC`/`P-256`/`ES256` signing keys only. The active `JWT_KEY_ID`
-key is always emitted first and wins duplicate `kid` values. Zeroth also uses
-those configured public keys to verify access tokens, introspection requests,
-and logout `id_token_hint` values during the rotation window.
+For the first install, set `JWT_KEY_ID` to the generated key's ID
+(`issuer-pq-1` in the example). Leave `JWT_SIGNING_ALG` and
+`JWT_PREVIOUS_PUBLIC_JWKS_JSON` unset. Configure relying parties to verify
+ML-DSA-44 with the published AKP key. A signature is 2,420 bytes before
+base64url encoding.
+
+When rotating an active issuer key, generate a new key with a distinct ID.
+Prepublish its public key through `JWT_PREVIOUS_PUBLIC_JWKS_JSON` and allow
+relying-party caches to refresh. Switch the active secret and ID together,
+and include the retiring public key in `JWT_PREVIOUS_PUBLIC_JWKS_JSON`
+until the last token signed with it expires.
+
+Third-party provider tokens, Apple client secrets, passkeys, wallets and edge
+TLS each have their own algorithm configuration.
 
 ## CPU Budget
 
@@ -447,9 +484,9 @@ hashing, JWT signing/verification, and loops count.
 
 Current guardrails:
 
-- ES256 signing material, derived JWKS, and derived verification keys are parsed
-  once per isolate and reused until `JWT_KEY_ID`, `JWT_ES256_PRIVATE_KEY`, or
-  `JWT_PREVIOUS_PUBLIC_JWKS_JSON` changes.
+- The Worker shares the expanded private signing key and public JWKS across
+  requests in an isolate. Changes to the algorithm, key ID, secret or rotation
+  set invalidate the cache.
 - Apple client-secret JWTs can be minted from deployment key material and cached
   per isolate until one hour before expiry, avoiding per-request PEM parsing.
 - Apple/Google provider JWKS responses are cached per isolate with a short TTL,
@@ -503,8 +540,7 @@ Current guardrails:
   form handler. `/login`, `/account`, `/admin`, and `/admin/clients` perform only
   bounded D1 reads. The API paths already use these reads. API endpoints do not
   render the UI.
-- Anonymous CORS preflight scans at most 256 registered clients and skips JSON
-  parsing for origin rows that cannot contain the request origin.
+- Anonymous CORS preflight performs one indexed D1 lookup by exact origin.
 - Provider callback routes still perform provider token exchange and D1 writes.
   They should be measured in Workers Logs before relying on the Free plan for
   production traffic.
@@ -592,7 +628,7 @@ Current guardrails:
   The endpoint reloads the D1 user before signing and rejects missing or disabled
   users. For `offline_access`, it can store a hashed refresh token. The token is
   bound to the code's browser session and original `auth_time`. The endpoint
-  returns ES256 access and ID tokens.
+  returns signed access and ID tokens.
 
   ID tokens include standard `email`, `email_verified`, `name`, and `picture`
   claims only for the corresponding scopes. Access and ID tokens include `sid`
@@ -643,8 +679,8 @@ curl -X POST "https://id.example.com/oauth/token" \
   --data-urlencode "scope=openid email profile offline_access"
 ```
 
-  Google `subject_token` must be an RS256 ID token whose `aud` is allowlisted by
-  `GOOGLE_NATIVE_CLIENT_IDS`. `nonce` is optional and, when supplied, must match
+  Google `subject_token` must be an RS256 ID token whose `aud` is mapped to the request’s
+  registered Zeroth client in `GOOGLE_NATIVE_AUDIENCES_JSON`. `nonce` is optional and, when supplied, must match
   the ID-token nonce claim.
 
 ```sh
@@ -665,7 +701,7 @@ curl -X POST "https://id.example.com/oauth/token" \
   Zeroth-owned tokens for the registered client.
 - `GET /.well-known/openid-configuration` advertises the authorization,
   token, revocation, introspection, userinfo, JWKS, and end-session endpoints,
-  ES256 token signing, `query` response mode, supported prompt values, and
+  the configured issuer signing algorithm, `query` response mode, supported prompt values, and
   `authorization_response_iss_parameter_supported: true`.
 
   `prompt=none` performs silent SSO only with a fresh active session.
@@ -687,12 +723,12 @@ curl -X POST "https://id.example.com/oauth/token" \
   handles browser CORS preflight for exact registered origins. Actual responses
   include credentialed CORS headers only for permitted origins. The identified
   client or active session defines the permitted origins.
-- `GET /.well-known/jwks.json` publishes the active ES256 public signing key
+- `GET /.well-known/jwks.json` publishes the active issuer public signing key
   plus optional previous public keys configured for rotation.
 - `GET /.well-known/apple-app-site-association` serves the configured
   `APPLE_APP_SITE_ASSOCIATION_JSON` payload for deployments that use Apple
   associated domains.
-- `GET /userinfo` verifies a Zeroth ES256 bearer access token. It loads the user
+- `GET /userinfo` verifies a Zeroth bearer access token. It loads the user
   and active token client from D1. It rejects disabled users and disabled or
   missing clients. It rejects session-bound tokens without an active D1 session.
   It returns profile fields that the token scope permits.
@@ -718,7 +754,7 @@ curl -X POST "https://id.example.com/oauth/token" \
   browser session. It unlinks the identity only when the current user owns it and
   has at least one other login identity.
 
-- `GET /validate` verifies a Zeroth ES256 bearer token or active browser session
+- `GET /validate` verifies a Zeroth bearer token or active browser session
   cookie. The referenced D1 user and client must remain active. Session-bound
   access tokens must reference an active D1 session. The response contains the
   validated subject, client, expiry, session ID, and scoped profile.

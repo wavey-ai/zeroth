@@ -15,7 +15,7 @@ fn now() -> i32 {
 fn fixture() -> ServiceRow {
     let key =
         es256_signing_key_from_config("client-one", &URL_SAFE_NO_PAD.encode([7u8; 32])).unwrap();
-    let jwk = es256_public_jwk(&key).unwrap();
+    let jwk = key.key.public_jwk(&key.kid);
     ServiceRow {
         id: "svc_deployer".into(),
         tenant_id: "alpha".into(),

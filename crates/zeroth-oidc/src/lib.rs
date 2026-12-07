@@ -9,13 +9,11 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use p256::ecdsa::{
-    signature::Verifier as _, Signature as Es256Signature, VerifyingKey as Es256VerifyingKey,
-};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::{form_urlencoded, Url};
 use zeroth_core::{Client, ClientId, ScopeSet, UserId};
+use zeroth_machine::crypto::SigningAlgorithm;
 
 pub const PKCE_CODE_VERIFIER_MIN_LEN: usize = 43;
 pub const PKCE_CODE_VERIFIER_MAX_LEN: usize = 128;
@@ -140,21 +138,26 @@ pub struct TokenResponse {
     pub scope: Option<String>,
 }
 
+pub use zeroth_machine::ServiceJwk as ZerothJwk;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ZerothJwks {
+    #[serde(deserialize_with = "read_issuer_keys")]
     pub keys: Vec<ZerothJwk>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ZerothJwk {
-    pub kty: String,
-    #[serde(rename = "use")]
-    pub key_use: String,
-    pub kid: String,
-    pub alg: String,
-    pub crv: String,
-    pub x: String,
-    pub y: String,
+// A relying party can receive standard optional JWK metadata (e.g. key_ops).
+// Key registration and rotation configuration use the strict ServiceJwks reader.
+fn read_issuer_keys<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<ZerothJwk>, D::Error> {
+    #[derive(Deserialize)]
+    struct IssuerJwk {
+        #[serde(flatten)]
+        key: ZerothJwk,
+    }
+    Ok(Vec::<IssuerJwk>::deserialize(de)?
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect())
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -240,6 +243,8 @@ pub struct ZerothPathAuthorizationError {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 struct SignedJwtHeader {
+    crit: Option<serde_json::Value>,
+    b64: Option<bool>,
     alg: String,
     #[serde(default)]
     kid: Option<String>,
@@ -751,15 +756,29 @@ fn verify_zeroth_signed_token<T: DeserializeOwned>(
             "JWT exceeds maximum allowed size",
         ));
     }
-    let segments = token.split('.').collect::<Vec<_>>();
-    if segments.len() != 3 || segments.iter().any(|segment| segment.is_empty()) {
+    let Some((input, signature)) = token.rsplit_once('.') else {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT must have three non-empty segments",
+        ));
+    };
+    let Some((header, payload)) = input.split_once('.') else {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT must have three non-empty segments",
+        ));
+    };
+    if header.is_empty() || payload.is_empty() || signature.is_empty() || payload.contains('.') {
         return Err(ZerothTokenError::invalid_token(
             "JWT must have three non-empty segments",
         ));
     }
 
-    let header = decode_jwt_segment::<SignedJwtHeader>(segments[0])?;
-    if header.alg != "ES256" {
+    let header = decode_jwt_segment::<SignedJwtHeader>(header)?;
+    if header.crit.is_some() || header.b64 == Some(false) {
+        return Err(ZerothTokenError::invalid_token(
+            "unsupported JWT header extension",
+        ));
+    }
+    if SigningAlgorithm::parse(&header.alg).is_err() {
         return Err(ZerothTokenError::invalid_token(format!(
             "unsupported JWT alg: {}",
             header.alg
@@ -769,25 +788,31 @@ fn verify_zeroth_signed_token<T: DeserializeOwned>(
         .kid
         .as_deref()
         .ok_or_else(|| ZerothTokenError::invalid_token("JWT kid is missing"))?;
-    let key = jwks
-        .keys
-        .iter()
-        .find(|key| key.kid == kid)
+    let mut matches = jwks.keys.iter().filter(|key| key.kid == kid);
+    let key = matches
+        .next()
         .ok_or_else(|| ZerothTokenError::invalid_token("JWT kid did not match JWKS"))?;
-    let verifying_key = es256_verifying_key_from_jwk(key)?;
-
-    let signature_bytes = decode_jwt_segment_bytes(segments[2])?;
-    let signature = Es256Signature::try_from(signature_bytes.as_slice()).map_err(|error| {
-        ZerothTokenError::invalid_token(format!("invalid ES256 signature: {error}"))
-    })?;
-    let signing_input = format!("{}.{}", segments[0], segments[1]);
-    verifying_key
-        .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| ZerothTokenError::invalid_token("JWT signature did not verify"))?;
+    if matches.next().is_some() {
+        return Err(ZerothTokenError::invalid_key("duplicate public key ID"));
+    }
+    if key.alg != header.alg {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT algorithm does not match its key",
+        ));
+    }
+    let signature = decode_jwt_segment_bytes(signature)?;
+    let verifying_key = key.verifying_key().map_err(ZerothTokenError::invalid_key)?;
+    if !verifying_key.verify(input.as_bytes(), &signature) {
+        return Err(ZerothTokenError::invalid_token(
+            "JWT signature did not verify",
+        ));
+    }
 
     // Machine principals have their own verifier and must never become a user
     // merely because a permissive claims deserializer drops their discriminator.
-    let principal: serde_json::Value = decode_jwt_segment(segments[1])?;
+    let payload = decode_jwt_segment_bytes(payload)?;
+    let principal: serde_json::Value = serde_json::from_slice(&payload)
+        .map_err(|_| ZerothTokenError::invalid_token("invalid JWT claims"))?;
     if principal.get("principal_type").is_some() {
         return Err(ZerothTokenError::invalid_token(
             "machine principal claims are not user tokens",
@@ -805,7 +830,8 @@ fn verify_zeroth_signed_token<T: DeserializeOwned>(
             ));
         }
     }
-    let claims = decode_jwt_segment::<T>(segments[1])?;
+    let claims = serde_json::from_slice(&payload)
+        .map_err(|error| ZerothTokenError::invalid_token(format!("invalid JWT claims: {error}")))?;
     Ok(claims)
 }
 
@@ -815,8 +841,12 @@ pub fn validate_zeroth_jwks(jwks: &ZerothJwks) -> Result<(), ZerothTokenError> {
             "JWKS must include at least one key",
         ));
     }
+    let mut kids = std::collections::HashSet::new();
     for key in &jwks.keys {
-        validate_zeroth_jwk(key)?;
+        if !kids.insert(&key.kid) {
+            return Err(ZerothTokenError::invalid_key("duplicate public key ID"));
+        }
+        key.verifying_key().map_err(ZerothTokenError::invalid_key)?;
     }
     Ok(())
 }
@@ -921,61 +951,6 @@ fn validate_zeroth_issued_access_token_claims(
         return Err(ZerothTokenError::invalid_token("JWT jti is empty"));
     }
     Ok(())
-}
-
-fn es256_verifying_key_from_jwk(key: &ZerothJwk) -> Result<Es256VerifyingKey, ZerothTokenError> {
-    validate_zeroth_jwk(key)?;
-    let x = decode_public_jwk_coordinate(&key.x, "x")?;
-    let y = decode_public_jwk_coordinate(&key.y, "y")?;
-    let mut point = Vec::with_capacity(65);
-    point.push(0x04);
-    point.extend_from_slice(&x);
-    point.extend_from_slice(&y);
-    Es256VerifyingKey::from_sec1_bytes(&point).map_err(|error| {
-        ZerothTokenError::invalid_key(format!("invalid ES256 public key {}: {error}", key.kid))
-    })
-}
-
-fn validate_zeroth_jwk(key: &ZerothJwk) -> Result<(), ZerothTokenError> {
-    if key.kty != "EC" {
-        return Err(ZerothTokenError::invalid_key("JWKS key kty must be EC"));
-    }
-    if key.key_use != "sig" {
-        return Err(ZerothTokenError::invalid_key("JWKS key use must be sig"));
-    }
-    if key.alg != "ES256" {
-        return Err(ZerothTokenError::invalid_key("JWKS key alg must be ES256"));
-    }
-    if key.crv != "P-256" {
-        return Err(ZerothTokenError::invalid_key("JWKS key crv must be P-256"));
-    }
-    if key.kid.trim().is_empty() {
-        return Err(ZerothTokenError::invalid_key("JWKS key kid is missing"));
-    }
-    decode_public_jwk_coordinate(&key.x, "x")?;
-    decode_public_jwk_coordinate(&key.y, "y")?;
-    Ok(())
-}
-
-fn decode_public_jwk_coordinate(
-    value: &str,
-    field_name: &str,
-) -> Result<Vec<u8>, ZerothTokenError> {
-    decode_base64url(value)
-        .map_err(|error| {
-            ZerothTokenError::invalid_key(format!(
-                "JWKS key {field_name} must be base64url: {error}"
-            ))
-        })
-        .and_then(|bytes| {
-            if bytes.len() == 32 {
-                Ok(bytes)
-            } else {
-                Err(ZerothTokenError::invalid_key(format!(
-                    "JWKS key {field_name} must decode to 32 bytes"
-                )))
-            }
-        })
 }
 
 fn decode_jwt_segment<T: serde::de::DeserializeOwned>(
@@ -1555,11 +1530,20 @@ mod tests {
     }
 
     #[test]
+    fn issuer_jwks_accepts_optional_jose_metadata() {
+        let jwks = test_jwks(&test_signing_key(), "issuer");
+        let mut json = serde_json::to_value(&jwks).unwrap();
+        json["keys"][0]["key_ops"] = serde_json::json!(["verify"]);
+        assert_eq!(serde_json::from_value::<ZerothJwks>(json).unwrap(), jwks);
+    }
+
+    #[test]
     fn zeroth_access_token_verifier_accepts_pre_upgrade_es256_signature() {
         // Frozen with p256 0.13.2 and the test scalar [1; 32]. This verifies
         // signature and JWK compatibility across the crypto dependency upgrade.
         let jwks = ZerothJwks {
             keys: vec![ZerothJwk {
+                public_key: None,
                 kty: "EC".into(),
                 key_use: "sig".into(),
                 kid: "compat-p256-013".into(),
@@ -1780,6 +1764,7 @@ mod tests {
         let token = token_with_bad_signature(signed_test_token(&signing_key, "test-key", &claims));
         let invalid_jwks = ZerothJwks {
             keys: vec![ZerothJwk {
+                public_key: None,
                 kty: "EC".to_owned(),
                 key_use: "sig".to_owned(),
                 kid: "test-key".to_owned(),
@@ -2174,6 +2159,7 @@ mod tests {
         let y = point.y().unwrap();
         ZerothJwks {
             keys: vec![ZerothJwk {
+                public_key: None,
                 kty: "EC".to_owned(),
                 key_use: "sig".to_owned(),
                 kid: kid.to_owned(),

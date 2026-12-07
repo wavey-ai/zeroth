@@ -1,9 +1,10 @@
-use super::{es256_private_scalar_from_config, option_value};
+use super::option_value;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use p256::ecdsa::SigningKey;
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroth_machine::{build_service_client_assertion_claims, sign_service_client_assertion};
+use zeroth_machine::crypto::{SigningAlgorithm, ML_DSA_SEED_PREFIX};
+use zeroth_machine::{build_service_client_assertion_claims, sign_service_assertion};
+use zeroth_oidc::issuer_key::signing_key_from_config;
 
 #[derive(Debug, Eq, PartialEq)]
 struct Options {
@@ -57,9 +58,12 @@ pub(super) fn run(args: Vec<String>) -> Result<(), String> {
 }
 
 fn create(options: &Options, private_key: &str, now: i64) -> Result<String, String> {
-    let scalar = es256_private_scalar_from_config(private_key)?;
-    let signing_key =
-        SigningKey::from_slice(&scalar).map_err(|_| "invalid ES256 private key".to_owned())?;
+    let algorithm = if private_key.trim().starts_with(ML_DSA_SEED_PREFIX) {
+        SigningAlgorithm::MlDsa44
+    } else {
+        SigningAlgorithm::Es256
+    };
+    let signing_key = signing_key_from_config(algorithm, private_key)?;
     let mut nonce = [0_u8; 32];
     getrandom::getrandom(&mut nonce).map_err(|_| "could not generate assertion identifier")?;
     let claims = build_service_client_assertion_claims(
@@ -70,7 +74,7 @@ fn create(options: &Options, private_key: &str, now: i64) -> Result<String, Stri
         &URL_SAFE_NO_PAD.encode(nonce),
     )
     .map_err(|error| error.description)?;
-    sign_service_client_assertion(&signing_key, &options.key_id, &claims)
+    sign_service_assertion(&signing_key, &options.key_id, &claims)
         .map_err(|error| error.description.to_owned())
 }
 
@@ -83,7 +87,8 @@ mod tests {
 
     #[test]
     fn cli_assertions_verify_with_registered_public_key_and_unique_identifiers() {
-        let key = crate::generate_signing_key_artifact("agent-v1").unwrap();
+        let key =
+            crate::generate_signing_key_artifact("agent-v1", SigningAlgorithm::default()).unwrap();
         let options = Options {
             client_id: "svc_cli".into(),
             key_id: "agent-v1".into(),
@@ -101,8 +106,8 @@ mod tests {
             public_jwks: ServiceJwks::from_json(&serde_json::to_string(&key.public_jwks).unwrap())
                 .unwrap(),
         };
-        let first = create(&options, &key.jwt_es256_private_key, 1_000).unwrap();
-        let second = create(&options, &key.jwt_es256_private_key, 1_000).unwrap();
+        let first = create(&options, key.private_key.value(), 1_000).unwrap();
+        let second = create(&options, key.private_key.value(), 1_000).unwrap();
         let validation = ServiceAssertionValidation {
             token_endpoint: options.audience.clone(),
             now: 1_001,

@@ -1,10 +1,6 @@
-use zeroth_oidc::issuer_key::es256_private_scalar_from_config;
-use base64::{
-    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
-    Engine as _,
-};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use p256::{
-    ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey},
+    ecdsa::{signature::Signer, Signature, SigningKey},
     pkcs8::DecodePrivateKey,
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +13,8 @@ use zeroth_core::{
     PasswordScheme, PASSWORD_CURRENT_VERSION, PASSWORD_PBKDF2_ITERATIONS,
     PASSWORD_PBKDF2_MAX_ITERATIONS, PASSWORD_PBKDF2_MIN_ITERATIONS,
 };
+use zeroth_machine::{crypto::{SigningAlgorithm, ML_DSA_SEED_PREFIX}, ServiceJwks};
+use zeroth_oidc::issuer_key::{es256_private_scalar_from_config, signing_key_from_config};
 use zeroth_server::{ZerothServerConfig, ROUTES};
 
 mod service_assertion;
@@ -87,7 +85,8 @@ fn main() {
             }
         }
         "signing-key" => match SigningKeyOptions::from_args(args).and_then(|options| {
-            generate_signing_key_artifact(&options.kid).map(|artifact| (options, artifact))
+            generate_signing_key_artifact(&options.kid, options.algorithm)
+                .map(|artifact| (options, artifact))
         }) {
             Ok((options, artifact)) => print_signing_key_artifact(&artifact, options.format),
             Err(error) => Err(error),
@@ -116,6 +115,7 @@ struct AppleClientSecretOptions {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct SigningKeyOptions {
+    algorithm: SigningAlgorithm,
     kid: String,
     format: SigningKeyOutputFormat,
 }
@@ -147,6 +147,7 @@ enum SigningKeyOutputFormat {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum SecretKind {
+    MlDsa44PrivateKey,
     Es256PrivateKey,
     ApplePrivateKey,
     PreviousPublicJwks,
@@ -170,44 +171,26 @@ struct AppleClientSecretClaims {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 struct SigningKeyArtifact {
     jwt_key_id: String,
-    jwt_es256_private_key: String,
-    public_jwks: PublicJwks,
+    jwt_signing_alg: SigningAlgorithm,
+    #[serde(flatten)]
+    private_key: GeneratedPrivateKey,
+    public_jwks: ServiceJwks,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
-struct PublicJwks {
-    keys: Vec<PublicJwk>,
+#[serde(rename_all = "snake_case")]
+enum GeneratedPrivateKey {
+    #[serde(rename = "jwt_ml_dsa_44_private_key")]
+    JwtMlDsa44PrivateKey(String),
+    JwtEs256PrivateKey(String),
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
-struct PublicJwk {
-    kty: &'static str,
-    #[serde(rename = "use")]
-    key_use: &'static str,
-    kid: String,
-    alg: &'static str,
-    crv: &'static str,
-    x: String,
-    y: String,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublicJwksInput {
-    keys: Vec<PublicJwkInput>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublicJwkInput {
-    kty: String,
-    #[serde(rename = "use")]
-    key_use: String,
-    kid: String,
-    alg: String,
-    crv: String,
-    x: String,
-    y: String,
+impl GeneratedPrivateKey {
+    fn value(&self) -> &str {
+        match self {
+            Self::JwtMlDsa44PrivateKey(s) | Self::JwtEs256PrivateKey(s) => s,
+        }
+    }
 }
 
 impl AppleClientSecretOptions {
@@ -275,10 +258,14 @@ impl SigningKeyOptions {
     fn from_args(args: Vec<String>) -> Result<Self, String> {
         let mut kid = None;
         let mut format = SigningKeyOutputFormat::Env;
+        let mut algorithm = SigningAlgorithm::default();
 
         let mut index = 0;
         while index < args.len() {
             match args[index].as_str() {
+                "--alg" => {
+                    algorithm = SigningAlgorithm::parse(&option_value(&args, &mut index, "--alg")?)?
+                }
                 "--kid" => kid = Some(option_value(&args, &mut index, "--kid")?),
                 "--format" => {
                     format = SigningKeyOutputFormat::from_value(&option_value(
@@ -295,10 +282,17 @@ impl SigningKeyOptions {
         }
 
         Ok(Self {
+            algorithm,
             kid: kid
                 .or_else(|| std::env::var("JWT_KEY_ID").ok())
                 .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| format!("zeroth-es256-{}", current_unix_timestamp())),
+                .unwrap_or_else(|| {
+                    format!(
+                        "zeroth-{}-{}",
+                        algorithm.name().to_ascii_lowercase(),
+                        current_unix_timestamp()
+                    )
+                }),
             format,
         })
     }
@@ -381,18 +375,19 @@ impl SecretKind {
         }
 
         Self::from_value(value.as_deref().ok_or_else(|| {
-            "validate-secret requires es256-private-key, apple-private-key, or previous-public-jwks"
+            "validate-secret requires ml-dsa-44-private-key, es256-private-key, apple-private-key, or previous-public-jwks"
                 .to_owned()
         })?)
     }
 
     fn from_value(value: &str) -> Result<Self, String> {
         match value {
+            "ml-dsa-44-private-key" => Ok(Self::MlDsa44PrivateKey),
             "es256-private-key" => Ok(Self::Es256PrivateKey),
             "apple-private-key" => Ok(Self::ApplePrivateKey),
             "previous-public-jwks" => Ok(Self::PreviousPublicJwks),
             _ => Err(
-                "validate-secret kind must be es256-private-key, apple-private-key, or previous-public-jwks"
+                "validate-secret kind must be ml-dsa-44-private-key, es256-private-key, apple-private-key, or previous-public-jwks"
                     .to_owned(),
             ),
         }
@@ -507,6 +502,9 @@ fn validate_secret_stdin(kind: SecretKind) -> Result<(), String> {
 
 fn validate_secret_value(kind: SecretKind, value: &str) -> Result<(), String> {
     match kind {
+        SecretKind::MlDsa44PrivateKey => {
+            signing_key_from_config(SigningAlgorithm::MlDsa44, value).map(|_| ())
+        }
         SecretKind::Es256PrivateKey => {
             let scalar = es256_private_scalar_from_config(value)?;
             SigningKey::from_slice(&scalar)
@@ -521,60 +519,13 @@ fn validate_secret_value(kind: SecretKind, value: &str) -> Result<(), String> {
 }
 
 fn validate_previous_public_jwks(value: &str) -> Result<(), String> {
-    let jwks = serde_json::from_str::<PublicJwksInput>(value)
+    let jwks = serde_json::from_str::<ServiceJwks>(value)
         .map_err(|error| format!("invalid previous public JWKS JSON: {error}"))?;
     if jwks.keys.is_empty() {
         return Err("previous public JWKS must include at least one key".to_owned());
     }
-    for key in jwks.keys {
-        validate_previous_public_jwk(&key)?;
-    }
-    Ok(())
-}
-
-fn validate_previous_public_jwk(key: &PublicJwkInput) -> Result<(), String> {
-    if key.kty != "EC" {
-        return Err("previous public JWKS only supports EC keys".to_owned());
-    }
-    if key.key_use != "sig" {
-        return Err("previous public JWKS keys must have use=sig".to_owned());
-    }
-    if key.alg != "ES256" {
-        return Err("previous public JWKS keys must have alg=ES256".to_owned());
-    }
-    if key.crv != "P-256" {
-        return Err("previous public JWKS keys must have crv=P-256".to_owned());
-    }
-    if key.kid.trim().is_empty() {
-        return Err("previous public JWKS keys must include kid".to_owned());
-    }
-    let x = decode_public_jwk_coordinate(&key.x, "x")?;
-    let y = decode_public_jwk_coordinate(&key.y, "y")?;
-    let mut point = Vec::with_capacity(65);
-    point.push(0x04);
-    point.extend_from_slice(&x);
-    point.extend_from_slice(&y);
-    VerifyingKey::from_sec1_bytes(&point)
-        .map_err(|error| format!("invalid previous public JWKS key {}: {error}", key.kid))?;
-    Ok(())
-}
-
-fn decode_public_jwk_coordinate(value: &str, field_name: &str) -> Result<Vec<u8>, String> {
-    URL_SAFE_NO_PAD
-        .decode(value)
-        .or_else(|_| URL_SAFE.decode(value))
-        .map_err(|error| {
-            format!("previous public JWKS key {field_name} must be base64url: {error}")
-        })
-        .and_then(|bytes| {
-            if bytes.len() == 32 {
-                Ok(bytes)
-            } else {
-                Err(format!(
-                    "previous public JWKS key {field_name} must decode to 32 bytes"
-                ))
-            }
-        })
+    zeroth_oidc::validate_zeroth_jwks(&zeroth_oidc::ZerothJwks { keys: jwks.keys })
+        .map_err(|e| e.description)
 }
 
 fn apple_client_secret(options: &AppleClientSecretOptions) -> Result<String, String> {
@@ -602,52 +553,47 @@ fn apple_client_secret(options: &AppleClientSecretOptions) -> Result<String, Str
     ))
 }
 
-fn generate_signing_key_artifact(kid: &str) -> Result<SigningKeyArtifact, String> {
+fn generate_signing_key_artifact(
+    kid: &str,
+    algorithm: SigningAlgorithm,
+) -> Result<SigningKeyArtifact, String> {
+    if kid.trim().is_empty() {
+        return Err("--kid must not be empty".into());
+    }
     loop {
-        let mut scalar = [0_u8; 32];
-        getrandom::getrandom(&mut scalar)
-            .map_err(|error| format!("could not read OS randomness: {error}"))?;
-        if let Ok(artifact) = signing_key_artifact_from_scalar(kid, &scalar) {
-            return Ok(artifact);
+        let mut seed = [0_u8; 32];
+        getrandom::getrandom(&mut seed)
+            .map_err(|e| format!("could not read OS randomness: {e}"))?;
+        // P-256 scalars must lie in the curve's field. Every ML-DSA seed is valid.
+        if algorithm == SigningAlgorithm::Es256 && SigningKey::from_slice(&seed).is_err() {
+            continue;
         }
+        return signing_key_artifact(kid, algorithm, &seed);
     }
 }
 
-fn signing_key_artifact_from_scalar(
+fn signing_key_artifact(
     kid: &str,
-    scalar: &[u8],
+    algorithm: SigningAlgorithm,
+    seed: &[u8; 32],
 ) -> Result<SigningKeyArtifact, String> {
     if kid.trim().is_empty() {
-        return Err("--kid must not be empty".to_owned());
+        return Err("--kid must not be empty".into());
     }
-    if scalar.len() != 32 {
-        return Err("ES256 signing key scalar must be 32 bytes".to_owned());
-    }
-
-    let signing_key = SigningKey::from_slice(scalar)
-        .map_err(|error| format!("invalid ES256 signing key scalar: {error}"))?;
-    let verifying_key = signing_key.verifying_key();
-    let point = verifying_key.to_sec1_point(false);
-    let x = point
-        .x()
-        .ok_or_else(|| "ES256 public key is missing x coordinate".to_owned())?;
-    let y = point
-        .y()
-        .ok_or_else(|| "ES256 public key is missing y coordinate".to_owned())?;
-
+    let encoded = URL_SAFE_NO_PAD.encode(seed);
+    let private_key = match algorithm {
+        SigningAlgorithm::MlDsa44 => {
+            GeneratedPrivateKey::JwtMlDsa44PrivateKey(format!("{ML_DSA_SEED_PREFIX}{encoded}"))
+        }
+        SigningAlgorithm::Es256 => GeneratedPrivateKey::JwtEs256PrivateKey(encoded),
+    };
+    let signing_key = signing_key_from_config(algorithm, private_key.value())?;
     Ok(SigningKeyArtifact {
-        jwt_key_id: kid.to_owned(),
-        jwt_es256_private_key: URL_SAFE_NO_PAD.encode(scalar),
-        public_jwks: PublicJwks {
-            keys: vec![PublicJwk {
-                kty: "EC",
-                key_use: "sig",
-                kid: kid.to_owned(),
-                alg: "ES256",
-                crv: "P-256",
-                x: URL_SAFE_NO_PAD.encode(x),
-                y: URL_SAFE_NO_PAD.encode(y),
-            }],
+        jwt_key_id: kid.into(),
+        jwt_signing_alg: algorithm,
+        private_key,
+        public_jwks: ServiceJwks {
+            keys: vec![signing_key.public_jwk(kid)],
         },
     })
 }
@@ -662,8 +608,9 @@ fn print_signing_key_artifact(
                 .map_err(|error| format!("could not serialize public JWKS: {error}"))?;
             println!("export JWT_KEY_ID={}", shell_quote(&artifact.jwt_key_id));
             println!(
-                "export JWT_ES256_PRIVATE_KEY={}",
-                shell_quote(&artifact.jwt_es256_private_key)
+                "export {}={}",
+                artifact.jwt_signing_alg.private_key_binding(),
+                shell_quote(artifact.private_key.value())
             );
             println!(
                 "# Public JWKS to keep for JWT_PREVIOUS_PUBLIC_JWKS_JSON after rotating away from this key:"
@@ -721,10 +668,10 @@ fn print_usage() {
   zeroth schema [--only all|migrations|compatibility] [--format sql|lines]
   zeroth password-policy benchmark
   zeroth password-policy validate
-  zeroth validate-secret es256-private-key|apple-private-key|previous-public-jwks < secret-value
+  zeroth validate-secret ml-dsa-44-private-key|es256-private-key|apple-private-key|previous-public-jwks < secret-value
   zeroth service-assertion --client-id SERVICE --key-id KID --audience HTTPS_ENDPOINT < private-key
   zeroth apple-client-secret --team-id TEAM --key-id KEY --client-id CLIENT --private-key AuthKey.p8 [--ttl-days 180]
-  zeroth signing-key [--kid KID] [--format env|json]"
+  zeroth signing-key [--alg ML-DSA-44|ES256] [--kid KID] [--format env|json]"
     );
 }
 
@@ -994,11 +941,47 @@ mod tests {
     }
 
     #[test]
-    fn validate_secret_accepts_generated_es256_private_key() {
-        let artifact = signing_key_artifact_from_scalar("wavey-id-test", &[1_u8; 32]).unwrap();
+    fn default_signing_artifact_exports_a_separate_seed_and_public_akp_key() {
+        let options = SigningKeyOptions::from_args(vec![]).unwrap();
+        assert_eq!(options.algorithm, SigningAlgorithm::MlDsa44);
+        let artifact = generate_signing_key_artifact("new-key", options.algorithm).unwrap();
+        let json = serde_json::to_value(&artifact).unwrap();
+        let private = json["jwt_ml_dsa_44_private_key"].as_str().unwrap();
+        validate_secret_value(SecretKind::MlDsa44PrivateKey, private).unwrap();
+        assert!(validate_secret_value(SecretKind::Es256PrivateKey, private).is_err());
+        assert!(validate_secret_value(
+            SecretKind::MlDsa44PrivateKey,
+            &URL_SAFE_NO_PAD.encode([1; 32])
+        )
+        .is_err());
+        let public = &json["public_jwks"]["keys"][0];
+        assert_eq!(public["kty"], "AKP");
+        assert_eq!(public["alg"], "ML-DSA-44");
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(public["pub"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            1312
+        );
+        for field in ["priv", "d", "crv", "x", "y"] {
+            assert!(public.get(field).is_none());
+        }
+        assert!(!json["public_jwks"].to_string().contains(private));
+        assert_eq!(
+            SigningKeyOptions::from_args(vec!["--alg".into(), "ES256".into()])
+                .unwrap()
+                .algorithm,
+            SigningAlgorithm::Es256
+        );
+    }
 
-        validate_secret_value(SecretKind::Es256PrivateKey, &artifact.jwt_es256_private_key)
-            .unwrap();
+    #[test]
+    fn validate_secret_accepts_generated_es256_private_key() {
+        let artifact =
+            signing_key_artifact("wavey-id-test", SigningAlgorithm::Es256, &[1_u8; 32]).unwrap();
+
+        validate_secret_value(SecretKind::Es256PrivateKey, artifact.private_key.value()).unwrap();
     }
 
     #[test]
@@ -1021,7 +1004,8 @@ mod tests {
 
     #[test]
     fn validate_secret_accepts_previous_public_jwks() {
-        let artifact = signing_key_artifact_from_scalar("wavey-id-test", &[3_u8; 32]).unwrap();
+        let artifact =
+            signing_key_artifact("wavey-id-test", SigningAlgorithm::Es256, &[3_u8; 32]).unwrap();
         let jwks_json = serde_json::to_string(&artifact.public_jwks).unwrap();
 
         validate_secret_value(SecretKind::PreviousPublicJwks, &jwks_json).unwrap();
@@ -1063,11 +1047,12 @@ mod tests {
     fn signing_key_artifact_uses_base64url_private_scalar_and_public_jwks() {
         let scalar = [1_u8; 32];
 
-        let artifact = signing_key_artifact_from_scalar("wavey-id-test", &scalar).unwrap();
+        let artifact =
+            signing_key_artifact("wavey-id-test", SigningAlgorithm::Es256, &scalar).unwrap();
 
         assert_eq!(artifact.jwt_key_id, "wavey-id-test");
         assert_eq!(
-            artifact.jwt_es256_private_key,
+            artifact.private_key.value(),
             "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
         );
         assert_eq!(artifact.public_jwks.keys.len(), 1);
@@ -1082,7 +1067,7 @@ mod tests {
 
     #[test]
     fn signing_key_artifact_rejects_empty_kid() {
-        let error = signing_key_artifact_from_scalar("", &[1_u8; 32]).unwrap_err();
+        let error = generate_signing_key_artifact("", SigningAlgorithm::Es256).unwrap_err();
 
         assert_eq!(error, "--kid must not be empty");
     }

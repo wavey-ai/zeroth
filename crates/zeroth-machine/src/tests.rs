@@ -13,6 +13,7 @@ fn key(byte: u8) -> SigningKey {
 fn jwk(key: &SigningKey, kid: &str) -> ServiceJwk {
     let point = key.verifying_key().to_sec1_point(false);
     ServiceJwk {
+        public_key: None,
         kty: "EC".into(),
         key_use: "sig".into(),
         kid: kid.into(),

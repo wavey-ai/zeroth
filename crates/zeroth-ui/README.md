@@ -42,7 +42,7 @@ the same shell at `/admin/tenants`.
 alias of the shared administration state, so tenant choices and CSRF handling
 stay consistent across screens.
 
-Service-client forms submit public ES256 JWKS only to `/service-clients`.
+Service-client forms submit public ML-DSA-44 or ES256 JWKS to `/service-clients`.
 Private JWK parameters are rejected before submission. Updates carry the
 loaded `expectedRevision` so a stale editor cannot overwrite a newer rotation.
 Every saved change advances the revision, which introspection enforces.

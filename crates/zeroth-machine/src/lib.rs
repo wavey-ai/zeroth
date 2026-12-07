@@ -1,4 +1,4 @@
-//! Portable service-principal policy and ES256 verification.
+//! Portable service-principal policy and JOSE signature verification.
 //!
 //! Verification does not consume an assertion. The issuer must atomically claim
 //! `(client.id, jti)` through the assertion's expiry, recheck the client revision,
@@ -7,11 +7,15 @@
 use std::collections::HashSet;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use p256::ecdsa::{signature::Signer as _, Signature, SigningKey, VerifyingKey};
+use p256::ecdsa::SigningKey;
+#[cfg(test)]
+use p256::ecdsa::{signature::Signer as _, Signature};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use url::Url;
 
-use p256::ecdsa::signature::Verifier as _;
+pub mod crypto;
+pub use crypto::PublicJwk as ServiceJwk;
+use crypto::{JwtSigningKey, SigningAlgorithm};
 
 pub const MAX_SERVICE_KEYS: usize = 8;
 pub const MAX_SERVICE_AUDIENCES: usize = 10;
@@ -19,7 +23,7 @@ pub const MAX_SERVICE_SCOPES: usize = 32;
 pub const MAX_SERVICE_TOKEN_TTL_SECONDS: u32 = 600;
 pub const MAX_SERVICE_ASSERTION_TTL_SECONDS: u32 = 300;
 pub const MAX_SERVICE_JWKS_BYTES: usize = 16 * 1024;
-pub const MAX_SERVICE_JWT_BYTES: usize = 8 * 1024;
+pub const MAX_SERVICE_JWT_BYTES: usize = 10 * 1024;
 const MAX_HEADER_BYTES: usize = 1024;
 const MAX_CLAIMS_BYTES: usize = 4096;
 const MAX_SCOPE_BYTES: usize = 2048;
@@ -47,37 +51,6 @@ fn invalid() -> ServiceTokenError {
     error("invalid_token", "invalid service credential")
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceJwk {
-    pub kty: String,
-    #[serde(rename = "use")]
-    pub key_use: String,
-    pub kid: String,
-    pub alg: String,
-    pub crv: String,
-    pub x: String,
-    pub y: String,
-}
-
-impl ServiceJwk {
-    fn verifying_key(&self) -> Result<VerifyingKey, ServiceTokenError> {
-        if self.kty != "EC" || self.key_use != "sig" || self.alg != "ES256" || self.crv != "P-256" {
-            return Err(invalid());
-        }
-        let x = URL_SAFE_NO_PAD.decode(&self.x).map_err(|_| invalid())?;
-        let y = URL_SAFE_NO_PAD.decode(&self.y).map_err(|_| invalid())?;
-        if x.len() != 32 || y.len() != 32 {
-            return Err(invalid());
-        }
-        let mut point = Vec::with_capacity(65);
-        point.push(0x04);
-        point.extend_from_slice(&x);
-        point.extend_from_slice(&y);
-        VerifyingKey::from_sec1_bytes(&point).map_err(|_| invalid())
-    }
-}
-
 /// Strict public-only registration format. Unknown members, including private
 /// JWK parameters, fail deserialization instead of being silently discarded.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -103,26 +76,17 @@ impl ServiceJwks {
         }
         let mut kids = HashSet::new();
         for key in &self.keys {
-            if !opaque_id(&key.kid)
-                || !kids.insert(&key.kid)
-                || key.x.len() != 43
-                || key.y.len() != 43
-            {
-                return Err(error("invalid_client_metadata", "invalid public key"));
+            if !opaque_id(&key.kid) || !kids.insert(&key.kid) {
+                return Err(error("invalid_client_metadata", "invalid public key ID"));
             }
-            for coordinate in [&key.x, &key.y] {
-                let bytes = URL_SAFE_NO_PAD.decode(coordinate).map_err(|_| {
-                    error("invalid_client_metadata", "invalid public key coordinate")
-                })?;
-                if bytes.len() != 32 || URL_SAFE_NO_PAD.encode(&bytes) != *coordinate {
-                    return Err(error(
-                        "invalid_client_metadata",
-                        "invalid public key coordinate",
-                    ));
-                }
+            if key.alg == "ES256" && (key.x.len() != 43 || key.y.len() != 43) {
+                return Err(error(
+                    "invalid_client_metadata",
+                    "invalid public key coordinate",
+                ));
             }
             key.verifying_key()
-                .map_err(|_| error("invalid_client_metadata", "invalid ES256 public key"))?;
+                .map_err(|_| error("invalid_client_metadata", "invalid public key"))?;
         }
         Ok(())
     }
@@ -253,7 +217,7 @@ pub fn verify_service_client_assertion(
         ));
     }
     let result = (|| {
-        let claims: ServiceClientAssertionClaims = verify_signed(token, &client.public_jwks)?;
+        let claims: ServiceClientAssertionClaims = verify_signed(token, &client.public_jwks.keys)?;
         validate_times(
             claims.iat,
             claims.exp,
@@ -349,7 +313,21 @@ pub fn verify_service_access_token(
     issuer_jwks: &ServiceJwks,
     validation: &ServiceAccessTokenValidation,
 ) -> Result<ServiceAccessTokenClaims, ServiceTokenError> {
-    let claims: ServiceAccessTokenClaims = verify_signed(token, issuer_jwks)?;
+    if token.len() > MAX_SERVICE_JWT_BYTES {
+        return Err(invalid());
+    }
+    issuer_jwks.validate()?;
+    verify_service_access_token_with_issuer_keys(token, &issuer_jwks.keys, validation)
+}
+
+/// Verify against an issuer's trusted public keys, which have their own rotation
+/// policy independent of the per-client registration limits.
+pub fn verify_service_access_token_with_issuer_keys(
+    token: &str,
+    issuer_keys: &[ServiceJwk],
+    validation: &ServiceAccessTokenValidation,
+) -> Result<ServiceAccessTokenClaims, ServiceTokenError> {
+    let claims: ServiceAccessTokenClaims = verify_signed(token, issuer_keys)?;
     validate_times(
         claims.iat,
         claims.exp,
@@ -423,13 +401,21 @@ pub fn sign_service_client_assertion(
     kid: &str,
     claims: &ServiceClientAssertionClaims,
 ) -> Result<String, ServiceTokenError> {
+    sign_service_assertion(&JwtSigningKey::Es256(signing_key.clone()), kid, claims)
+}
+
+pub fn sign_service_assertion(
+    signing_key: &JwtSigningKey,
+    kid: &str,
+    claims: &ServiceClientAssertionClaims,
+) -> Result<String, ServiceTokenError> {
     if !opaque_id(kid) || claims.iss != claims.sub {
         return Err(invalid());
     }
-    let header = serde_json::json!({"alg":"ES256","kid":kid,"typ":"JWT"});
+    let header = serde_json::json!({"alg":signing_key.algorithm().name(),"kid":kid,"typ":"JWT"});
     let input = format!("{}.{}", encode_json(&header)?, encode_json(claims)?);
-    let signature: Signature = signing_key.sign(input.as_bytes());
-    let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+    let signature = signing_key.sign(input.as_bytes()).map_err(|_| invalid())?;
+    let token = format!("{input}.{signature}");
     if token.len() > MAX_SERVICE_JWT_BYTES {
         return Err(invalid());
     }
@@ -447,7 +433,7 @@ struct Header {
 
 fn verify_signed<T: DeserializeOwned>(
     token: &str,
-    jwks: &ServiceJwks,
+    keys: &[ServiceJwk],
 ) -> Result<T, ServiceTokenError> {
     if token.len() > MAX_SERVICE_JWT_BYTES {
         return Err(invalid());
@@ -460,8 +446,8 @@ fn verify_signed<T: DeserializeOwned>(
         return Err(invalid());
     }
     let header: Header = decode_json(header, MAX_HEADER_BYTES)?;
-    if header.alg != "ES256"
-        || !opaque_id(&header.kid)
+    let algorithm = SigningAlgorithm::parse(&header.alg).map_err(|_| invalid())?;
+    if header.kid.trim().is_empty()
         || header
             .typ
             .as_deref()
@@ -471,19 +457,17 @@ fn verify_signed<T: DeserializeOwned>(
     }
     // Decode and bound all parts before curve work or deserializing claim types.
     let payload = decode_segment(payload, MAX_CLAIMS_BYTES)?;
-    let signature = decode_segment(signature, 64)?;
-    let signature = Signature::try_from(signature.as_slice()).map_err(|_| invalid())?;
-    jwks.validate()?;
-    let key = jwks
-        .keys
-        .iter()
-        .find(|key| key.kid == header.kid)
-        .ok_or_else(invalid)?;
+    let signature = decode_segment(signature, algorithm.signature_size())?;
+    let mut matches = keys.iter().filter(|key| key.kid == header.kid);
+    let key = matches.next().ok_or_else(invalid)?;
+    if key.alg != header.alg || matches.next().is_some() {
+        return Err(invalid());
+    }
     let verifying_key = key.verifying_key().map_err(|_| invalid())?;
     let input = token.rsplit_once('.').ok_or_else(invalid)?.0;
-    verifying_key
-        .verify(input.as_bytes(), &signature)
-        .map_err(|_| invalid())?;
+    if !verifying_key.verify(input.as_bytes(), &signature) {
+        return Err(invalid());
+    }
     serde_json::from_slice(&payload).map_err(|_| invalid())
 }
 

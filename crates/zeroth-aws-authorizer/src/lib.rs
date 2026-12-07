@@ -151,6 +151,7 @@ mod tests {
         let point = key.verifying_key().to_sec1_point(false);
         let jwks = ZerothJwks {
             keys: vec![ZerothJwk {
+                public_key: None,
                 kty: "EC".into(),
                 key_use: "sig".into(),
                 kid: "test".into(),

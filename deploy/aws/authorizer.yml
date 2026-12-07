@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Reusable Zeroth ES256 token authorizer for an AWS HTTP API
+Description: Reusable Zeroth token authorizer for an AWS HTTP API
 
 Parameters:
   CodeBucket:

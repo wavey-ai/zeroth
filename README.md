@@ -42,6 +42,19 @@ Worker, storage or cloud adapters. `zeroth-oidc` retains the compatible
 `worker-build` produces `build/worker/shim.mjs`, and D1 is exposed through a
 `ZEROTH_DB` binding.
 
+## Issuer signing
+
+Zeroth defaults to ML-DSA-44 for access tokens, ID tokens and downstream issuer
+tokens. Generate the private Worker secret and public rotation record with
+`zeroth signing-key --format json`. Configure `JWT_KEY_ID` and
+`JWT_ML_DSA_44_PRIVATE_KEY`. The public JWKS uses the RFC 9964 `AKP` key type.
+Each ML-DSA-44 signature adds 3,227 base64url characters to a compact JWT.
+
+For a first install, start with one ML-DSA-44 key and leave
+`JWT_SIGNING_ALG` and `JWT_PREVIOUS_PUBLIC_JWKS_JSON` unset. The authenticated
+`POST /__zeroth/db/ensure` initializes an empty D1 database before the first
+user signs in. [Worker setup and key rotation](crates/zeroth-worker/README.md#issuer-signing-and-rotation)
+
 ## UI Screenshots
 
 | Hosted login | Account management |
@@ -102,19 +115,19 @@ Implemented so far:
 - Worker `/ready` public launch preflight for HTTPS issuer, parseable signing
   material, and Apple/Google/Spotify provider configuration without D1 reads or
   secret disclosure
-- Worker JWKS publishing and token verification for the active ES256 signing
-  key plus optional previous public ES256 keys during signing-key rotation
+- Worker JWKS publishing and token verification for the active issuer signing
+  key plus optional previous public signing keys during signing-key rotation
 - CLI `signing-key` generator for fresh Zeroth issuer keys and public JWKS
   rotation records
 - CLI `schema` exporter for generic D1 migrations and compatibility repair SQL,
   so deployments do not copy `zeroth-storage` schema details by hand
-- CLI `validate-secret` checks for Zeroth ES256 private keys, Apple PKCS #8
+- CLI `validate-secret` checks for Zeroth ML-DSA-44 and ES256 private keys, Apple PKCS #8
   private keys, and previous public JWKS rotation JSON without printing secret
   material
 - Worker `/clients` management API as the minimal Auth0-management replacement.
   It creates, updates, lists, and disables registered clients in D1. A deployment
   admin token or allowlisted Zeroth browser session protects it
-- Worker `/tokens` and `/api/tokens` short-lived ES256 bearer-token minting for
+- Worker `/tokens` and `/api/tokens` short-lived signed bearer-token minting for
   client-configured downstream issuers such as `yl-record-issuer`, with the
   audience and TTL editable through the client admin UI
 - Worker `POST /__zeroth/db/ensure` schema bootstrap endpoint. The same admin gate
@@ -161,7 +174,7 @@ Implemented so far:
   Relying apps receive an OIDC error response instead of JSON. It contains
   `error`, original app state, and `iss` for failures that are safe to redirect.
 - tenant-scoped service clients managed at `/admin/service-clients`, with
-  ES256 `private_key_jwt` authentication and the `client_credentials` grant at
+  ML-DSA-44 or ES256 `private_key_jwt` authentication and the `client_credentials` grant at
   `/oauth/token`. Service tokens carry explicit audiences/scopes and expire in
   at most ten minutes; assertion replay checks, issuance and audit capture commit
   together. Machine identities use public-key registration over HTTPS independently
@@ -184,7 +197,7 @@ Implemented so far:
   revocation, introspection, userinfo, session, sessions, profile, identities,
   validate, and logout
   endpoints
-- ES256 Zeroth-owned access and ID token issuance. ID tokens contain standard
+- ML-DSA-44 by default for Zeroth-owned access and ID token issuance. ID tokens contain standard
   scoped `email` and `profile` claims. Conservative `roles` claims use `user`
   and add `admin` for active admin memberships. The tokens support session-bound
   `sid`, refresh tokens for `offline_access`, and Worker JWKS
@@ -214,7 +227,7 @@ Implemented so far:
   introspect as inactive when their D1 session is missing, revoked, expired, or
   mismatched.
 
-- Worker `/userinfo` with ES256 bearer-token verification and a D1-backed scoped
+- Worker `/userinfo` with issuer bearer-token verification and a D1-backed scoped
   profile. It rejects disabled users and disabled or missing token clients before
   it returns profile data. Session-bound access tokens require an active browser
   session
@@ -235,7 +248,7 @@ Implemented so far:
   also checks the active D1 session
 - Leptos account/login UI for hosted provider choice, profile management,
   linked identities, sessions, and compact OIDC application inventory
-- Worker CPU-budget guardrails for the 10 ms Free-plan target. They cache ES256
+- Worker CPU-budget guardrails for the 10 ms Free-plan target. They cache issuer
   signing material and provider JWKS. They also bound lists, queries,
   request-path cleanup, and CORS origin scans
 - CLI minting of Sign in with Apple client-secret JWTs from Apple team/key/client
