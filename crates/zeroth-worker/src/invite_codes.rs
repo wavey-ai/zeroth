@@ -844,6 +844,25 @@ pub(crate) async fn should_show_invite_code_field(
     Ok(invite_code_policy(env).show_field)
 }
 
+pub(crate) fn merge_redeemed_user_features<'a>(
+    rows: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut has_any_redemption = false;
+    let mut raw_list = Vec::new();
+    for raw in rows {
+        has_any_redemption = true;
+        raw_list.push(raw);
+    }
+    if !has_any_redemption {
+        return Vec::new();
+    }
+    let mut features = merge_feature_flags(raw_list);
+    if !features.iter().any(|f| f == "invited") {
+        features.insert(0, "invited".to_owned());
+    }
+    features
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn list_user_unlocked_features(
     db: &worker::d1::D1Database,
@@ -868,7 +887,7 @@ pub(crate) async fn list_user_unlocked_features(
         return Ok(Vec::new());
     };
     let rows = res.results::<FeatureRow>().unwrap_or_default();
-    Ok(merge_feature_flags(
+    Ok(merge_redeemed_user_features(
         rows.iter().map(|r| r.unlocked_features_json.as_str()),
     ))
 }
@@ -2125,5 +2144,17 @@ mod tests {
 
         let merged = merge_feature_flags([r#"["pro_mastering","beta"]"#, r#"["beta","stems"]"#]);
         assert_eq!(merged, vec!["beta", "pro_mastering", "stems"]);
+
+        // Users with zero redemptions have empty features; any redeemed invite grants "invited"
+        assert!(merge_redeemed_user_features(std::iter::empty::<&str>()).is_empty());
+        assert_eq!(merge_redeemed_user_features(["[]"]), vec!["invited"]);
+        assert_eq!(
+            merge_redeemed_user_features([r#"["pro"]"#]),
+            vec!["invited", "pro"]
+        );
+        assert_eq!(
+            merge_redeemed_user_features([r#"["invited","pro"]"#]),
+            vec!["invited", "pro"]
+        );
     }
 }
