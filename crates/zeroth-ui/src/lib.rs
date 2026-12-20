@@ -299,9 +299,9 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
           return;
         }
       } catch (_) {}
-      pollTimer = window.setTimeout(poll, 3000);
+      pollTimer = window.setTimeout(poll, 2000);
     };
-    pollTimer = window.setTimeout(poll, 3000);
+    pollTimer = window.setTimeout(poll, 2000);
   };
 
   if (codeForm) {
@@ -2148,6 +2148,7 @@ pub struct ZerothUiConfig {
     pub allow_local_login: bool,
     pub show_passkey_login: bool,
     pub show_magic_link_login: bool,
+    pub show_magic_link_verification_code: bool,
 }
 
 impl ZerothUiConfig {
@@ -2173,6 +2174,7 @@ impl ZerothUiConfig {
             allow_local_login: true,
             show_passkey_login: false,
             show_magic_link_login: false,
+            show_magic_link_verification_code: false,
         }
     }
 }
@@ -2731,6 +2733,21 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
                 .return_to
                 .as_deref()
                 .unwrap_or(&config.redirect_uri);
+            let waiting_copy = if config.show_magic_link_verification_code {
+                "Check your email and click the sign-in link, or enter the 6-digit code below."
+            } else {
+                "Check your email and tap the sign-in link on any device — this page will sign you in automatically."
+            };
+            let code_form_html = if config.show_magic_link_verification_code {
+                concat!(
+                    "<form id=\"zeroth-magic-link-code-form\" class=\"yl-login-code-form\">",
+                    "<label for=\"zeroth-magic-code\">Verification code</label>",
+                    "<input id=\"zeroth-magic-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"7\" placeholder=\"000 000\" required>",
+                    "<button type=\"submit\">Verify code</button></form>"
+                )
+            } else {
+                ""
+            };
             format!(
                 concat!(
                     "<div id=\"zeroth-yl-alert\" class=\"yl-login-alert\" role=\"alert\" hidden></div>",
@@ -2741,16 +2758,15 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
                     "<input id=\"zeroth-magic-email\" name=\"email\" type=\"email\" autocomplete=\"email\" inputmode=\"email\" placeholder=\"Email\" required>",
                     "<button type=\"submit\">Continue with email</button></form>",
                     "<div id=\"zeroth-magic-link-waiting\" class=\"yl-login-waiting\" hidden>",
-                    "<p role=\"status\" aria-live=\"polite\">Check your email and click the sign-in link, or enter the 6-digit code below.</p>",
-                    "<form id=\"zeroth-magic-link-code-form\" class=\"yl-login-code-form\">",
-                    "<label for=\"zeroth-magic-code\">Verification code</label>",
-                    "<input id=\"zeroth-magic-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"7\" placeholder=\"000 000\" required>",
-                    "<button type=\"submit\">Verify code</button></form>",
+                    "<p role=\"status\" aria-live=\"polite\">{}</p>",
+                    "{}",
                     "<button id=\"zeroth-magic-link-reset\" class=\"yl-login-reset\" type=\"button\">Use a different email</button></div>"
                 ),
                 escape_text(&action),
                 escape_text(&config.client_id),
-                escape_text(return_to)
+                escape_text(return_to),
+                waiting_copy,
+                code_form_html
             )
         })
         .unwrap_or_default();
@@ -3042,6 +3058,12 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     } else {
         "Continue"
     };
+    let show_magic_link_verification_code = config.show_magic_link_verification_code;
+    let magic_link_waiting_copy = if show_magic_link_verification_code {
+        "Check your email — click the link to sign in, or enter the 6-digit verification code below."
+    } else {
+        "Check your email and tap the sign-in link on any device — this page will sign you in automatically."
+    };
     let magic_link_section = (!signed_in && config.allow_local_login && config.show_magic_link_login).then(|| {
         view! {
             <div class="zeroth-auth-group">
@@ -3059,14 +3081,16 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                     </div>
                 </form>
                 <div id="zeroth-magic-link-waiting" hidden=true class="zeroth-magic-waiting">
-                    <p id="zeroth-magic-link-waiting-text" class="zeroth-row-meta" role="status" aria-live="polite">"Check your email — click the link to sign in, or enter the 6-digit verification code below."</p>
-                    <form id="zeroth-magic-link-code-form" class="zeroth-form zeroth-magic-code-form" data-zeroth-magic-code="true">
-                        <div class="zeroth-field">
-                            <label for="zeroth-magic-code">"Verification code"</label>
-                            <input id="zeroth-magic-code" class="zeroth-code-input" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000 000" required=true />
-                        </div>
-                        <button id="zeroth-magic-link-code-submit" class="zeroth-action zeroth-primary" type="submit">"Verify code"</button>
-                    </form>
+                    <p id="zeroth-magic-link-waiting-text" class="zeroth-row-meta" role="status" aria-live="polite" data-default-text=magic_link_waiting_copy>{magic_link_waiting_copy}</p>
+                    {show_magic_link_verification_code.then(|| view! {
+                        <form id="zeroth-magic-link-code-form" class="zeroth-form zeroth-magic-code-form" data-zeroth-magic-code="true">
+                            <div class="zeroth-field">
+                                <label for="zeroth-magic-code">"Verification code"</label>
+                                <input id="zeroth-magic-code" class="zeroth-code-input" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000 000" required=true />
+                            </div>
+                            <button id="zeroth-magic-link-code-submit" class="zeroth-action zeroth-primary" type="submit">"Verify code"</button>
+                        </form>
+                    })}
                     <button id="zeroth-magic-link-reset" class="zeroth-action" type="button">"Use a different email"</button>
                 </div>
             </div>
@@ -5306,9 +5330,9 @@ function zerothMagicLinkStartPolling(returnTo, pollToken) {
         }
       }
     } catch (_) {}
-    zerothMagicLinkPollTimer = window.setTimeout(poll, 3000);
+    zerothMagicLinkPollTimer = window.setTimeout(poll, 2000);
   };
-  zerothMagicLinkPollTimer = window.setTimeout(poll, 3000);
+  zerothMagicLinkPollTimer = window.setTimeout(poll, 2000);
 }
 
 function zerothMagicLinkStopPolling() {
@@ -5381,7 +5405,7 @@ function zerothBindAccountControls() {
       const text = document.getElementById("zeroth-magic-link-waiting-text");
       const codeInput = document.getElementById("zeroth-magic-code");
       if (codeInput instanceof HTMLInputElement) codeInput.value = "";
-      if (text) text.textContent = "Check your email — click the link to sign in, or enter the 6-digit verification code below.";
+      if (text) text.textContent = text.dataset.defaultText || "Check your email and tap the sign-in link on any device — this page will sign you in automatically.";
       if (waitEl) waitEl.hidden = true;
       if (formEl) {
         formEl.hidden = false;
@@ -6596,6 +6620,35 @@ mod tests {
             "https://app.wavey.io/auth/callback",
         );
         config.show_magic_link_login = true;
+        let mut default_state = ZerothUiState::new(config.clone())
+            .with_product_name("WAVEY")
+            .with_theme(ZerothUiTheme {
+                brand_icon: Some("https://wavey.io/assets/brand/needletail-mark-128.png".to_owned()),
+                login_style: Some("branded".to_owned()),
+                page_background_from: Some("#07070b".to_owned()),
+                page_background_to: Some("#0b0c14".to_owned()),
+                panel_background: Some("#11131e".to_owned()),
+                panel_border_color: Some("#262b42".to_owned()),
+                text_color: Some("#f5f6fb".to_owned()),
+                muted_text_color: Some("#8f98b8".to_owned()),
+                accent_color: Some("#ff2582".to_owned()),
+                accent_hover_color: Some("#ff4898".to_owned()),
+                accent_text_color: Some("#ffffff".to_owned()),
+                subtitle: Some("NEEDLETAIL MEDIA MESH".to_owned()),
+                tagline: Some("Enter your email for a one-time sign-in link.".to_owned()),
+                wordmark_color: Some("#ff2582".to_owned()),
+                hide_more_options: true,
+                ..ZerothUiTheme::default()
+            });
+        default_state.providers.clear();
+
+        let default_doc = render_account_document(default_state);
+        assert!(default_doc.contains("zeroth-login-branded"));
+        assert!(default_doc.contains("Continue with Magic Link"));
+        assert!(!default_doc.contains("zeroth-magic-link-code-form"));
+        assert!(!default_doc.contains("zeroth-magic-code"));
+
+        config.show_magic_link_verification_code = true;
         let mut state = ZerothUiState::new(config)
             .with_product_name("WAVEY")
             .with_theme(ZerothUiTheme {

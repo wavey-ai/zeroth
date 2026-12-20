@@ -250,6 +250,7 @@ const PASSWORD_DUMMY_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 const MAGIC_LINK_TTL_SECONDS: i32 = 10 * 60;
 const MAGIC_LINK_CODE_MAX_ATTEMPTS: i32 = 5;
+const MAGIC_LINK_VERIFICATION_CODE_ENV: &str = "MAGIC_LINK_VERIFICATION_CODE";
 const MAGIC_LINK_CLEANUP_LIMIT: i32 = 64;
 const MAGIC_LINK_EMAIL_ERROR_DETAIL_MAX_CHARS: usize = 160;
 const MAGIC_LINK_DELIVERY_CLOUDFLARE_EMAIL: &str = "cloudflare_email";
@@ -3942,7 +3943,7 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
 
     let response = match (request.method(), route_path) {
         (Method::Options, path) if cors_path(path) => cors_preflight(request, env).await,
-        (Method::Get, "/") => redirect_to_path(&url, "/login"),
+        (Method::Get, "/") => hosted_root(request, env).await,
         (Method::Get, "/health") => json(&HealthResponse {
             ok: true,
             service: "zeroth",
@@ -4084,7 +4085,9 @@ fn with_response_security_headers(response: Response) -> worker::Result<Response
     // runtime. Build a mutable copy and replace the response headers instead.
     let headers = response.headers().clone();
     headers.set("X-Content-Type-Options", "nosniff")?;
-    headers.set("Referrer-Policy", "no-referrer")?;
+    if headers.get("Referrer-Policy")?.is_none() {
+        headers.set("Referrer-Policy", "no-referrer")?;
+    }
     headers.set("X-Frame-Options", "DENY")?;
     headers.set("Permissions-Policy", PERMISSIONS_POLICY)?;
     headers.set("Strict-Transport-Security", "max-age=31536000")?;
@@ -8918,15 +8921,21 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
         return public_response();
     }
 
-    let verification_code = generate_magic_link_verification_code()?;
-    let verification_code_hash =
-        hash_magic_link_verification_code(&poll_token_hash, &verification_code);
+    let verification_code_enabled = magic_link_verification_code_enabled(&env);
+    let verification_code = if verification_code_enabled {
+        Some(generate_magic_link_verification_code()?)
+    } else {
+        None
+    };
+    let verification_code_hash = verification_code
+        .as_deref()
+        .map(|code| hash_magic_link_verification_code(&poll_token_hash, code));
 
     put_magic_link(
         &db,
         &token_hash,
         &poll_token_hash,
-        &verification_code_hash,
+        verification_code_hash.as_deref(),
         &email,
         user_id.as_deref(),
         &client.id.0,
@@ -8937,7 +8946,8 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
     )
     .await?;
     let link = magic_link_url(&config, &token)?;
-    let sent = match send_magic_link_email(&env, &email, &link, &verification_code).await {
+    let sent = match send_magic_link_email(&env, &email, &link, verification_code.as_deref()).await
+    {
         Ok(sent) => sent,
         Err(error) => {
             let error_class = classify_magic_link_email_error(&error);
@@ -8971,6 +8981,7 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
             "ok": true,
             "message": PUBLIC_LOCAL_AUTH_RESPONSE_MESSAGE,
             "pollToken": poll_token,
+            "verificationCodeRequired": verification_code_enabled,
         }),
         202,
     )?;
@@ -9039,11 +9050,16 @@ async fn magic_link_confirm(request: Request, env: Env) -> worker::Result<Respon
         config.public_base_url.trim_end_matches('/')
     );
     let cancel_href = format!("{}/login", config.public_base_url.trim_end_matches('/'));
+    let confirm_message = if magic_link_verification_code_enabled(&env) {
+        "This will sign you in on this browser. If you requested this link on another device, enter the 6-digit code from the email there."
+    } else {
+        "Tap below to finish signing in. If you requested this link on another device, it will sign in automatically too."
+    };
     let document = render_themed_confirmation_document(
         &env,
         "Confirm Magic Link",
         "Continue with magic link?",
-        "This will sign you in on this browser. If you requested this link on another device, enter the 6-digit code from the email there.",
+        confirm_message,
         &action,
         "Continue to sign in",
         &cancel_href,
@@ -9064,7 +9080,12 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
     let now = unix_timestamp_seconds();
     let rate_limit_key = rate_limit_key_from_env(&env).map_err(worker_error)?;
     if let Some(ref origin) = request_origin(&request)? {
-        if !origin_matches_public_base_url(origin, &config.public_base_url) {
+        let sec_fetch_site = request_header(&request, "Sec-Fetch-Site")?;
+        if !magic_link_consume_origin_allowed(
+            origin,
+            sec_fetch_site.as_deref(),
+            &config.public_base_url,
+        ) {
             return oauth_error_json("invalid_request", cors_disallowed_origin(origin), 403);
         }
     }
@@ -9203,7 +9224,8 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
         now,
     )
     .await?;
-    let return_to = url::Url::parse(&issue.return_to)
+    let return_to_str = normalize_post_login_return_to(&issue.return_to, &config.public_base_url);
+    let return_to = url::Url::parse(&return_to_str)
         .map_err(|e| worker_error(format!("invalid return_to: {e}")))?;
     let mut response = Response::redirect(return_to)?;
     response = with_set_cookie(
@@ -9301,6 +9323,7 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
         return json_status(&serde_json::json!({"status": "expired"}), 200);
     }
 
+    let require_verification_code = magic_link_verification_code_enabled(&env);
     let submitted_code = body
         .code
         .as_deref()
@@ -9308,6 +9331,13 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
         .filter(|value| !value.is_empty());
 
     if let Some(raw_code) = submitted_code {
+        if !require_verification_code {
+            return oauth_error_json(
+                "invalid_request",
+                "verification code is not enabled for this server",
+                400,
+            );
+        }
         let ip = rate_limit_request_ip(&request)?.unwrap_or_else(|| "missing".to_owned());
         let subjects = [rate_limit_subject(
             RateLimitPolicy {
@@ -9487,8 +9517,9 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
             )
             .await?
         };
+        let return_to = normalize_post_login_return_to(&issue.return_to, &config.public_base_url);
         let response = json_status(
-            &serde_json::json!({"status": "complete", "returnTo": issue.return_to}),
+            &serde_json::json!({"status": "complete", "returnTo": return_to}),
             200,
         )?;
         let response = with_set_cookie(
@@ -9506,10 +9537,11 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
     let Some(_session_id) = row.consumed_session_id.as_deref() else {
         return json_status(&serde_json::json!({"status": "pending"}), 200);
     };
-    // Prevent cross-browser session hijacking: if the magic link was opened in
-    // a different browser/device (e.g. phone), require the 6-digit code from
-    // the email before issuing a session to this polling browser.
-    if !should_allow_magic_link_poll_without_code(&row) {
+    // When MAGIC_LINK_VERIFICATION_CODE=true, require the 6-digit code from the
+    // email before issuing a session to a different polling browser/device.
+    // When disabled (default), tapping the link on any device signs in the
+    // waiting browser that holds the matching HttpOnly poll binding cookie.
+    if !should_allow_magic_link_poll_without_code(&row, require_verification_code) {
         return json_status(&serde_json::json!({"status": "verification_required"}), 200);
     }
     let Some(user_id) = row.user_id else {
@@ -9538,8 +9570,9 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
         now,
     )
     .await?;
+    let return_to = normalize_post_login_return_to(&issue.return_to, &config.public_base_url);
     let response = json_status(
-        &serde_json::json!({"status": "complete", "returnTo": issue.return_to}),
+        &serde_json::json!({"status": "complete", "returnTo": return_to}),
         200,
     )?;
     let response = with_set_cookie(
@@ -9890,9 +9923,15 @@ async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::
         );
     }
 
-    let verification_code = generate_magic_link_verification_code()?;
-    let verification_code_hash =
-        hash_magic_link_verification_code(&poll_token_hash, &verification_code);
+    let verification_code_enabled = magic_link_verification_code_enabled(&env);
+    let verification_code = if verification_code_enabled {
+        Some(generate_magic_link_verification_code()?)
+    } else {
+        None
+    };
+    let verification_code_hash = verification_code
+        .as_deref()
+        .map(|code| hash_magic_link_verification_code(&poll_token_hash, code));
     let ip_hash = (!ip.is_empty() && ip != "missing").then(|| hash_secret(&ip));
     let user_agent = body
         .user_agent
@@ -9905,7 +9944,7 @@ async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::
         &db,
         &token_hash,
         &poll_token_hash,
-        &verification_code_hash,
+        verification_code_hash.as_deref(),
         &email,
         user_id.as_deref(),
         &client.id.0,
@@ -9916,7 +9955,8 @@ async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::
     )
     .await?;
     let link = headless_magic_link_url(&confirm_base, &token);
-    let sent = match send_magic_link_email(&env, &email, &link, &verification_code).await {
+    let sent = match send_magic_link_email(&env, &email, &link, verification_code.as_deref()).await
+    {
         Ok(sent) => sent,
         Err(error) => {
             let error_class = classify_magic_link_email_error(&error);
@@ -9951,6 +9991,7 @@ async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::
             "message": PUBLIC_LOCAL_AUTH_RESPONSE_MESSAGE,
             "pollToken": poll_token,
             "expiresInSeconds": MAGIC_LINK_TTL_SECONDS,
+            "verificationCodeRequired": verification_code_enabled,
         }),
         202,
     )
@@ -10174,6 +10215,7 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
         return json_status(&serde_json::json!({"status": "expired"}), 200);
     }
 
+    let require_verification_code = magic_link_verification_code_enabled(&env);
     let submitted_code = body
         .code
         .as_deref()
@@ -10181,6 +10223,13 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
         .filter(|value| !value.is_empty());
 
     if let Some(raw_code) = submitted_code {
+        if !require_verification_code {
+            return oauth_error_json(
+                "invalid_request",
+                "verification code is not enabled for this server",
+                400,
+            );
+        }
         let subjects = [rate_limit_subject(
             RateLimitPolicy {
                 scope: RATE_LIMIT_SCOPE_MAGIC_LINK_CODE_IP,
@@ -10369,7 +10418,7 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
     let Some(_session_id) = row.consumed_session_id.as_deref() else {
         return json_status(&serde_json::json!({"status": "pending"}), 200);
     };
-    if !should_allow_magic_link_poll_without_code(&row) {
+    if !should_allow_magic_link_poll_without_code(&row, require_verification_code) {
         return json_status(&serde_json::json!({"status": "verification_required"}), 200);
     }
     let Some(user_id) = row.user_id else {
@@ -11033,6 +11082,22 @@ fn known_route_path(path: &str) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
+async fn hosted_root(request: Request, env: Env) -> worker::Result<Response> {
+    let url = request.url()?;
+    let config = server_config(&env, &url);
+    let db = env.d1(D1_BINDING)?;
+    let now = unix_timestamp_seconds();
+    let current = current_session_from_request(&request, &env, &db, &config, now).await?;
+    let path = if current.is_some() {
+        "/account"
+    } else {
+        "/login"
+    };
+    let response = redirect_to_path(&url, path)?;
+    with_refreshed_session_cookie(response, current.as_ref(), &config, now)
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn hosted_login(request: Request, env: Env) -> worker::Result<Response> {
     let url = request.url()?;
     if !authorization_login_request_present(&url) {
@@ -11349,6 +11414,7 @@ async fn hosted_account(request: Request, env: Env) -> worker::Result<Response> 
     if let Some(rc) = &registered_client {
         apply_client_login_method_visibility(&mut ui_config, &rc.visible_login_methods);
     }
+    ui_config.show_magic_link_verification_code = magic_link_verification_code_enabled(&env);
 
     let mut state = ZerothUiState::new(ui_config).with_product_name(product_name_from_env(&env));
     state.show_admin_link = if let Some(current) = &current {
@@ -11925,7 +11991,8 @@ async fn hosted_session_login_document(
         }
     }
     if current.is_some() {
-        let target = url::Url::parse(&return_to)
+        let target_str = normalize_post_login_return_to(&return_to, &config.public_base_url);
+        let target = url::Url::parse(&target_str)
             .map_err(|error| worker_error(format!("invalid session login return_to: {error}")))?;
         let response = Response::redirect(target)?;
         return with_refreshed_session_cookie(response, current.as_ref(), &config, now);
@@ -11955,6 +12022,7 @@ async fn hosted_session_login_document(
             .map(|secret| csrf_token(&secret, &current.session.id, CSRF_ROUTE_FAMILY_ACCOUNT, now))
     });
     apply_client_login_method_visibility(&mut ui_config, &registered_client.visible_login_methods);
+    ui_config.show_magic_link_verification_code = magic_link_verification_code_enabled(env);
     let target_url = ui_config.return_to.clone();
 
     let mut state = themed_login_state(
@@ -12019,6 +12087,7 @@ async fn hosted_authorization_document(
             .map(|secret| csrf_token(&secret, &current.session.id, CSRF_ROUTE_FAMILY_ACCOUNT, now))
     });
     apply_client_login_method_visibility(&mut ui_config, &registered_client.visible_login_methods);
+    ui_config.show_magic_link_verification_code = magic_link_verification_code_enabled(env);
     let target_url = ui_config
         .return_to
         .clone()
@@ -13606,7 +13675,7 @@ fn render_browser_error_document(
 #[cfg(target_arch = "wasm32")]
 fn with_confirmation_document_headers(response: Response) -> worker::Result<Response> {
     response.headers().set("Cache-Control", "no-store")?;
-    response.headers().set("Referrer-Policy", "no-referrer")?;
+    response.headers().set("Referrer-Policy", "same-origin")?;
     response.headers().set("X-Frame-Options", "DENY")?;
     response.headers().set(
         "Content-Security-Policy",
@@ -14897,8 +14966,28 @@ fn verify_magic_link_code_hash(
     constant_time_eq(&candidate, expected_hash)
 }
 
-fn should_allow_magic_link_poll_without_code(row: &MagicLinkRow) -> bool {
-    row.consumed_session_id.is_some() && row.same_browser != 0
+fn magic_link_verification_code_enabled_from_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed.eq_ignore_ascii_case("true")
+            || trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn magic_link_verification_code_enabled(env: &Env) -> bool {
+    magic_link_verification_code_enabled_from_value(
+        binding_value_from_env(env, MAGIC_LINK_VERIFICATION_CODE_ENV).as_deref(),
+    )
+}
+
+fn should_allow_magic_link_poll_without_code(
+    row: &MagicLinkRow,
+    require_verification_code: bool,
+) -> bool {
+    row.consumed_session_id.is_some() && (!require_verification_code || row.same_browser != 0)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -14920,7 +15009,7 @@ async fn put_magic_link(
     db: &worker::d1::D1Database,
     token_hash: &str,
     poll_token_hash: &str,
-    verification_code_hash: &str,
+    verification_code_hash: Option<&str>,
     email: &str,
     user_id: Option<&str>,
     client_id: &str,
@@ -14929,13 +15018,14 @@ async fn put_magic_link(
     user_agent: Option<&str>,
     ip_hash: Option<&str>,
 ) -> worker::Result<()> {
+    let verification_code_hash = d1_optional_text(verification_code_hash);
     let user_id = d1_optional_text(user_id);
     let user_agent = d1_optional_text(user_agent);
     let ip_hash = d1_optional_text(ip_hash);
     let args = [
         worker::d1::D1Type::Text(token_hash),
         worker::d1::D1Type::Text(poll_token_hash),
-        worker::d1::D1Type::Text(verification_code_hash),
+        verification_code_hash,
         worker::d1::D1Type::Text(email),
         user_id,
         worker::d1::D1Type::Text(client_id),
@@ -18420,6 +18510,19 @@ fn client_return_to_from_url(
     Ok(return_to)
 }
 
+fn normalize_post_login_return_to(return_to: &str, issuer_base_url: &str) -> String {
+    let Ok(target) = url::Url::parse(return_to) else {
+        return return_to.to_owned();
+    };
+    let Ok(issuer) = url::Url::parse(issuer_base_url) else {
+        return return_to.to_owned();
+    };
+    if target.origin() == issuer.origin() && matches!(target.path(), "/" | "/login") {
+        return format!("{}/account", issuer_base_url.trim_end_matches('/'));
+    }
+    return_to.to_owned()
+}
+
 fn session_login_return_to_from_url(
     url: &url::Url,
     client: &Client,
@@ -18427,10 +18530,10 @@ fn session_login_return_to_from_url(
 ) -> Result<String, String> {
     let return_to = query_param(url, "return_to")
         .or_else(|| query_param(url, "redirect_uri"))
-        .unwrap_or_else(|| format!("{}/", issuer_base_url.trim_end_matches('/')));
+        .unwrap_or_else(|| format!("{}/account", issuer_base_url.trim_end_matches('/')));
 
     validate_client_return_to(&return_to, client, Some(issuer_base_url))?;
-    Ok(return_to)
+    Ok(normalize_post_login_return_to(&return_to, issuer_base_url))
 }
 
 fn identity_link_return_to_from_url(
@@ -22872,7 +22975,7 @@ async fn send_magic_link_email(
     env: &Env,
     email: &str,
     link: &str,
-    verification_code: &str,
+    verification_code: Option<&str>,
 ) -> Result<bool, String> {
     let Some(from) = magic_link_from_env(env) else {
         return Ok(false);
@@ -22928,7 +23031,7 @@ fn magic_link_email_content(
     env: &Env,
     from: &str,
     link: &str,
-    verification_code: &str,
+    verification_code: Option<&str>,
 ) -> MagicLinkEmailContent {
     let catalog = login_theme_catalog_from_env(env);
     let default_theme = &catalog.default;
@@ -22936,7 +23039,6 @@ fn magic_link_email_content(
         .trimmed_name()
         .or_else(|| env_string(env, "PRODUCT_NAME"))
         .unwrap_or_else(|| "Zeroth".to_owned());
-    let formatted_code = format_magic_link_code_for_email(verification_code);
     let bg = default_theme
         .page_background_from
         .as_deref()
@@ -22960,16 +23062,15 @@ fn magic_link_email_content(
         .as_deref()
         .unwrap_or("#ffffff");
     let subject = format!("Sign in to {product_name}");
-    let text = format!(
-        "Sign in to {product_name}:\n\n\
-         {link}\n\n\
-         Signing in on another browser or device? Enter this 6-digit verification code where you requested the link:\n\n\
-         {formatted_code}\n\n\
-         This link and code expire in 10 minutes. If you did not request this email, you can safely ignore it."
-    );
     let escaped_name = html_escape_text(&product_name);
     let escaped_link = html_escape_text(link);
-    let escaped_code = html_escape_text(&formatted_code);
+    let escaped_bg = html_escape_text(bg);
+    let escaped_panel_bg = html_escape_text(panel_bg);
+    let escaped_border = html_escape_text(border);
+    let escaped_text_color = html_escape_text(text_color);
+    let escaped_muted = html_escape_text(muted);
+    let escaped_accent = html_escape_text(accent);
+    let escaped_accent_text = html_escape_text(accent_text);
     let icon_markup = default_theme
         .trimmed_icon()
         .map(|src| {
@@ -22979,15 +23080,32 @@ fn magic_link_email_content(
             )
         })
         .unwrap_or_default();
+    let (text, code_block_html, footer_copy) = if let Some(code) = verification_code {
+        let formatted_code = format_magic_link_code_for_email(code);
+        let escaped_code = html_escape_text(&formatted_code);
+        let text = format!(
+            "Sign in to {product_name}:\n\n\
+             {link}\n\n\
+             Signing in on another browser or device? Enter this 6-digit verification code where you requested the link:\n\n\
+             {formatted_code}\n\n\
+             This link and code expire in 10 minutes. If you did not request this email, you can safely ignore it."
+        );
+        let code_block_html = format!(
+            r#"<div style="border:1px solid {escaped_border};border-radius:10px;padding:16px;margin:0 0 20px;background:{escaped_bg};"><div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:{escaped_muted};margin-bottom:8px;">Verification code (for another device or browser)</div><div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:28px;font-weight:800;letter-spacing:0.22em;color:{escaped_text_color};">{escaped_code}</div></div>"#
+        );
+        let footer_copy = "This link and code expire in 10 minutes. Never share this code with anyone. If you didn't request this sign-in, you can safely ignore this email.";
+        (text, code_block_html, footer_copy)
+    } else {
+        let text = format!(
+            "Sign in to {product_name}:\n\n\
+             {link}\n\n\
+             Tap this link on any device to sign in. This link expires in 10 minutes. If you did not request this email, you can safely ignore it."
+        );
+        let footer_copy = "This link expires in 10 minutes. If you didn't request this sign-in, you can safely ignore this email.";
+        (text, String::new(), footer_copy)
+    };
     let html = format!(
-        r#"<div style="margin:0;padding:32px 16px;background:{bg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:{text_color};"><div style="max-width:480px;margin:0 auto;background:{panel_bg};border:1px solid {border};border-radius:12px;padding:28px 24px;"><div style="margin-bottom:20px;">{icon_markup}<span style="font-size:20px;font-weight:800;letter-spacing:0.04em;vertical-align:middle;color:{accent};">{escaped_name}</span></div><p style="margin:0 0 18px;font-size:15px;line-height:1.5;color:{text_color};">Click below to sign in to <strong>{escaped_name}</strong>:</p><p style="margin:0 0 22px;"><a href="{escaped_link}" style="display:inline-block;background:{accent};color:{accent_text};text-decoration:none;font-weight:700;font-size:15px;padding:12px 20px;border-radius:8px;">Sign in to {escaped_name}</a></p><div style="border:1px solid {border};border-radius:10px;padding:16px;margin:0 0 20px;background:{bg};"><div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:{muted};margin-bottom:8px;">Verification code (for another device or browser)</div><div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:28px;font-weight:800;letter-spacing:0.22em;color:{text_color};">{escaped_code}</div></div><p style="margin:0 0 10px;font-size:12px;line-height:1.5;color:{muted};word-break:break-all;">Or copy this link: <a href="{escaped_link}" style="color:{accent};">{escaped_link}</a></p><p style="margin:0;font-size:12px;line-height:1.5;color:{muted};">This link and code expire in 10 minutes. Never share this code with anyone. If you didn't request this sign-in, you can safely ignore this email.</p></div></div>"#,
-        bg = html_escape_text(bg),
-        panel_bg = html_escape_text(panel_bg),
-        border = html_escape_text(border),
-        text_color = html_escape_text(text_color),
-        muted = html_escape_text(muted),
-        accent = html_escape_text(accent),
-        accent_text = html_escape_text(accent_text),
+        r#"<div style="margin:0;padding:32px 16px;background:{escaped_bg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:{escaped_text_color};"><div style="max-width:480px;margin:0 auto;background:{escaped_panel_bg};border:1px solid {escaped_border};border-radius:12px;padding:28px 24px;"><div style="margin-bottom:20px;">{icon_markup}<span style="font-size:20px;font-weight:800;letter-spacing:0.04em;vertical-align:middle;color:{escaped_accent};">{escaped_name}</span></div><p style="margin:0 0 18px;font-size:15px;line-height:1.5;color:{escaped_text_color};">Click below to sign in to <strong>{escaped_name}</strong>:</p><p style="margin:0 0 22px;"><a href="{escaped_link}" style="display:inline-block;background:{escaped_accent};color:{escaped_accent_text};text-decoration:none;font-weight:700;font-size:15px;padding:12px 20px;border-radius:8px;">Sign in to {escaped_name}</a></p>{code_block_html}<p style="margin:0 0 10px;font-size:12px;line-height:1.5;color:{escaped_muted};word-break:break-all;">Or copy this link: <a href="{escaped_link}" style="color:{escaped_accent};">{escaped_link}</a></p><p style="margin:0;font-size:12px;line-height:1.5;color:{escaped_muted};">{footer_copy}</p></div></div>"#
     );
     MagicLinkEmailContent {
         from: from.to_owned(),
@@ -23378,7 +23496,7 @@ fn passkey_return_to(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{}/", config.issuer().issuer.trim_end_matches('/')));
+        .unwrap_or_else(|| format!("{}/account", config.issuer().issuer.trim_end_matches('/')));
     let value = if value.starts_with('/') {
         let mut target = request_url.clone();
         target.set_path(&value);
@@ -23390,7 +23508,10 @@ fn passkey_return_to(
     };
     validate_client_return_to(&value, client, Some(&config.public_base_url))
         .map_err(|error| worker_error(format!("invalid passkey return_to: {error}")))?;
-    Ok(value)
+    Ok(normalize_post_login_return_to(
+        &value,
+        &config.public_base_url,
+    ))
 }
 
 fn validate_passkey_email(value: &str) -> Result<String, String> {
@@ -25096,6 +25217,20 @@ fn origin_matches_public_base_url(origin: &str, public_base_url: &str) -> bool {
         return false;
     };
     base_url.origin().ascii_serialization() == origin
+}
+
+fn magic_link_consume_origin_allowed(
+    origin: &str,
+    sec_fetch_site: Option<&str>,
+    public_base_url: &str,
+) -> bool {
+    if origin_matches_public_base_url(origin, public_base_url) {
+        return true;
+    }
+    origin == "null"
+        && sec_fetch_site
+            .map(str::trim)
+            .is_some_and(|site| site.eq_ignore_ascii_case("same-origin"))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -27827,7 +27962,24 @@ mod tests {
     }
 
     #[test]
-    fn magic_link_poll_without_code_requires_same_browser_consumption() {
+    fn magic_link_verification_code_flag_defaults_disabled_and_parses_truthy_values() {
+        assert!(!magic_link_verification_code_enabled_from_value(None));
+        assert!(!magic_link_verification_code_enabled_from_value(Some("")));
+        assert!(!magic_link_verification_code_enabled_from_value(Some(
+            "false"
+        )));
+        assert!(!magic_link_verification_code_enabled_from_value(Some("0")));
+        assert!(magic_link_verification_code_enabled_from_value(Some("true")));
+        assert!(magic_link_verification_code_enabled_from_value(Some(
+            " TRUE "
+        )));
+        assert!(magic_link_verification_code_enabled_from_value(Some("1")));
+        assert!(magic_link_verification_code_enabled_from_value(Some("yes")));
+        assert!(magic_link_verification_code_enabled_from_value(Some("on")));
+    }
+
+    #[test]
+    fn magic_link_poll_without_code_respects_verification_code_flag() {
         let base = MagicLinkRow {
             token_hash: "tok".to_owned(),
             email: "alice@example.com".to_owned(),
@@ -27845,21 +27997,66 @@ mod tests {
             verification_attempts: 0,
             same_browser: 0,
         };
-        // Cross-browser (e.g. Alice opened Bob's requested link on her phone): MUST NOT auto-login Bob!
-        assert!(!should_allow_magic_link_poll_without_code(&base));
-        // Same-browser (consuming browser carried the matching HttpOnly poll binding cookie): allowed.
+        // Verification code disabled (default): tapping on phone logs in any waiting device.
+        assert!(should_allow_magic_link_poll_without_code(&base, false));
+        // Verification code enabled: cross-browser poll requires the 6-digit code.
+        assert!(!should_allow_magic_link_poll_without_code(&base, true));
+        // Same-browser (consuming browser carried the matching HttpOnly poll binding cookie): allowed in both modes.
         let same_browser_row = MagicLinkRow {
             same_browser: 1,
             ..base.clone()
         };
-        assert!(should_allow_magic_link_poll_without_code(&same_browser_row));
-        // Unconsumed: not allowed.
+        assert!(should_allow_magic_link_poll_without_code(
+            &same_browser_row,
+            true
+        ));
+        assert!(should_allow_magic_link_poll_without_code(
+            &same_browser_row,
+            false
+        ));
+        // Unconsumed: never allowed in either mode.
         let pending_row = MagicLinkRow {
             consumed_session_id: None,
             same_browser: 1,
             ..base
         };
-        assert!(!should_allow_magic_link_poll_without_code(&pending_row));
+        assert!(!should_allow_magic_link_poll_without_code(
+            &pending_row,
+            true
+        ));
+        assert!(!should_allow_magic_link_poll_without_code(
+            &pending_row,
+            false
+        ));
+    }
+
+    #[test]
+    fn magic_link_consume_origin_allows_same_origin_null_form_post() {
+        assert!(magic_link_consume_origin_allowed(
+            "https://id.wavey.baby",
+            Some("same-origin"),
+            "https://id.wavey.baby"
+        ));
+        assert!(magic_link_consume_origin_allowed(
+            "null",
+            Some("same-origin"),
+            "https://id.wavey.baby"
+        ));
+        assert!(!magic_link_consume_origin_allowed(
+            "null",
+            Some("cross-site"),
+            "https://id.wavey.baby"
+        ));
+        assert!(!magic_link_consume_origin_allowed(
+            "null",
+            None,
+            "https://id.wavey.baby"
+        ));
+        assert!(!magic_link_consume_origin_allowed(
+            "https://evil.example.com",
+            Some("same-origin"),
+            "https://id.wavey.baby"
+        ));
     }
 
     #[test]
@@ -29824,7 +30021,7 @@ mod tests {
     }
 
     #[test]
-    fn session_login_return_to_defaults_to_home() {
+    fn session_login_return_to_defaults_to_hosted_account_and_avoids_login_loop() {
         let client = Client {
             id: ClientId("wavey-browser".to_owned()),
             name: "Wavey Browser SSO".to_owned(),
@@ -29838,7 +30035,26 @@ mod tests {
 
         assert_eq!(
             session_login_return_to_from_url(&url, &client, "https://id.example.com").unwrap(),
-            "https://id.example.com/"
+            "https://id.example.com/account"
+        );
+        let root_return =
+            url::Url::parse("https://id.example.com/login?return_to=https%3A%2F%2Fid.example.com%2F")
+                .unwrap();
+        assert_eq!(
+            session_login_return_to_from_url(&root_return, &client, "https://id.example.com")
+                .unwrap(),
+            "https://id.example.com/account"
+        );
+        assert_eq!(
+            normalize_post_login_return_to("https://id.example.com/login", "https://id.example.com"),
+            "https://id.example.com/account"
+        );
+        assert_eq!(
+            normalize_post_login_return_to(
+                "https://id.example.com/authorize?client_id=wavey-browser",
+                "https://id.example.com"
+            ),
+            "https://id.example.com/authorize?client_id=wavey-browser"
         );
     }
 

@@ -335,7 +335,9 @@ wrangler secret put MAILCHANNELS_API_KEY # optional for MAGIC_LINK_DELIVERY=mail
 
 Non-secret deployment vars include `PUBLIC_BASE_URL`, `SESSION_COOKIE_NAME`,
 `TX_COOKIE_NAME`, `APPLE_NATIVE_CLIENT_IDS`, `GOOGLE_NATIVE_AUDIENCES_JSON`,
-`MAGIC_LINK_FROM`, optional
+`MAGIC_LINK_FROM`, optional `MAGIC_LINK_VERIFICATION_CODE` (`true` to require a
+6-digit code for cross-device magic-link sign-in; defaults to `false` so tapping
+the link on any device logs in waiting browsers), optional
 `MAGIC_LINK_DELIVERY`, optional `MAGIC_LINK_WEBHOOK_URL`, and optional
 `SESSION_COOKIE_DOMAIN`.
 
