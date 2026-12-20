@@ -4,6 +4,7 @@
   const usersEndpoint = "/users";
   const tenantsEndpoint = "/tenants";
   const serviceClientsEndpoint = "/service-clients";
+  const invitesEndpoint = "/invites";
   const providersEndpoint = "/providers/status";
   const localAuthEndpoint = "/local-auth/status";
   const eventsEndpoint = "/events";
@@ -63,6 +64,15 @@
   const serviceForm = $("zeroth-service-form");
   const serviceEditor = $("zeroth-service-editor");
   const serviceTenantFilter = $("zeroth-service-tenant-filter");
+  const inviteRows = $("zeroth-invite-rows");
+  const inviteForm = $("zeroth-invite-form");
+  const inviteEditor = $("zeroth-invite-editor");
+  const inviteFilterForm = $("zeroth-invites-filter-form");
+  const inviteDetail = $("zeroth-invite-detail");
+  const inviteRedemptionRows = $("zeroth-invite-redemption-rows");
+  let loadedInvites = [];
+  let activeInviteDetail = null;
+  let inviteRequestId = 0;
   let loadedServiceClients = [];
   let editingServiceClient = null;
   let serviceRequestId = 0;
@@ -497,9 +507,28 @@
     }
   }
 
+  function refreshInviteClientOptions() {
+    if (!inviteForm || !inviteForm.elements.clientId) return;
+    const select = inviteForm.elements.clientId;
+    const current = select.value;
+    select.replaceChildren();
+    const anyOpt = document.createElement("option");
+    anyOpt.value = "";
+    anyOpt.textContent = "Any application";
+    select.appendChild(anyOpt);
+    for (const client of loadedClients) {
+      const opt = document.createElement("option");
+      opt.value = client.id;
+      opt.textContent = `${client.name} (${client.id})`;
+      select.appendChild(opt);
+    }
+    select.value = current;
+  }
+
   function renderRows(clients) {
     loadedClients = clients;
     refreshTenantClientPicker();
+    refreshInviteClientOptions();
     rows.replaceChildren();
     setCountLabel(count, clients.length, "clients");
     setMetric("zeroth-metric-clients", clients.length);
@@ -1650,6 +1679,315 @@
     status.textContent = "Connected";
   }
 
+  async function copyCodeToClipboard(code, button) {
+    try {
+      await navigator.clipboard.writeText(code);
+      setMessage(`Copied invite code ${code}. Share the code directly — never as a link.`);
+      if (button instanceof HTMLButtonElement) {
+        const previous = button.textContent;
+        button.textContent = "Copied";
+        window.setTimeout(() => { button.textContent = previous; }, 1600);
+      }
+    } catch (_) {
+      setMessage(`Invite code: ${code}`);
+    }
+  }
+
+  function renderInviteLocationChips(target, emptyEl, stats) {
+    if (!target) return;
+    target.replaceChildren();
+    const items = Array.isArray(stats) ? stats : [];
+    if (items.length === 0) {
+      if (emptyEl) {
+        emptyEl.hidden = false;
+        target.appendChild(emptyEl);
+      } else {
+        const none = document.createElement("span");
+        none.className = "zeroth-row-meta";
+        none.textContent = "No tracked redemptions yet.";
+        target.appendChild(none);
+      }
+      return;
+    }
+    for (const stat of items) {
+      const chip = document.createElement("span");
+      chip.className = "zeroth-invite-loc-chip";
+      chip.textContent = `${stat.label || "Unknown"} · ${stat.count || 0}`;
+      target.appendChild(chip);
+    }
+  }
+
+  function renderInviteRows(invites, locationSummary, required) {
+    loadedInvites = Array.isArray(invites) ? invites : [];
+    if (!inviteRows) return;
+    inviteRows.replaceChildren();
+    const activeCount = loadedInvites.filter((item) => item.status === "active").length;
+    setMetric("zeroth-metric-invites", activeCount);
+    const summaryEl = $("zeroth-invite-summary");
+    if (summaryEl) {
+      summaryEl.textContent = `${loadedInvites.length} invite ${loadedInvites.length === 1 ? "code" : "codes"} (${activeCount} active)`;
+    }
+    const policyEl = $("zeroth-invite-policy");
+    if (policyEl && typeof required === "boolean") {
+      policyEl.textContent = required ? "Required for new accounts" : "Optional on sign-up";
+      policyEl.className = required ? "zeroth-status zeroth-status-ok" : "zeroth-status";
+    }
+    renderInviteLocationChips($("zeroth-invite-locations"), $("zeroth-invite-locations-empty"), locationSummary);
+
+    if (loadedInvites.length === 0) {
+      const empty = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 6;
+      cell.className = "zeroth-empty";
+      cell.textContent = "No matching invite codes. Create a code or adjust the filters.";
+      empty.appendChild(cell);
+      inviteRows.appendChild(empty);
+      return;
+    }
+
+    for (const invite of loadedInvites) {
+      const row = document.createElement("tr");
+      row.dataset.inviteId = invite.id;
+      row.dataset.inviteCode = invite.code;
+
+      const codeCell = document.createElement("td");
+      const codeWrap = document.createElement("div");
+      codeWrap.className = "zeroth-invite-code-cell";
+      const badge = document.createElement("span");
+      badge.className = "zeroth-invite-code-badge zeroth-code";
+      badge.textContent = invite.code || "-";
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "zeroth-action";
+      copyBtn.type = "button";
+      copyBtn.dataset.zerothCopyInvite = invite.code || "";
+      copyBtn.textContent = "Copy code";
+      codeWrap.append(badge, copyBtn);
+      codeCell.appendChild(codeWrap);
+      if (invite.clientId) {
+        setText(codeCell, `App: ${invite.clientId}`, "zeroth-row-meta zeroth-code");
+      }
+
+      const noteCell = document.createElement("td");
+      setText(noteCell, invite.note || "No note", "zeroth-row-title");
+      if (invite.intendedLocation) {
+        setText(noteCell, `Target: ${invite.intendedLocation}`, "zeroth-row-meta");
+      }
+      const allowed = Array.isArray(invite.allowedCountries) && invite.allowedCountries.length > 0
+        ? `Allowed: ${invite.allowedCountries.join(", ")}`
+        : "Any country";
+      setText(noteCell, allowed, "zeroth-row-meta zeroth-code");
+
+      const statusCell = document.createElement("td");
+      const pill = document.createElement("span");
+      const st = String(invite.status || "unknown").toLowerCase();
+      pill.className = st === "active" ? "zeroth-status zeroth-status-ok" : "zeroth-status zeroth-status-warn";
+      pill.textContent = st.charAt(0).toUpperCase() + st.slice(1);
+      statusCell.appendChild(pill);
+      if (invite.expiresAt) {
+        setText(statusCell, `Expires ${displayTime(invite.expiresAt)}`, "zeroth-row-meta");
+      }
+
+      const usesCell = document.createElement("td");
+      const maxLabel = invite.maxUses === null || invite.maxUses === undefined ? "Unlimited" : String(invite.maxUses);
+      setText(usesCell, `${invite.useCount || 0} / ${maxLabel}`, "zeroth-code");
+
+      const locCell = document.createElement("td");
+      const locs = Array.isArray(invite.locations) ? invite.locations : [];
+      setText(locCell, locs.length > 0 ? locs.join(" · ") : (invite.lastLocation || "No redemptions yet"));
+      if (invite.lastUsedAt) {
+        setText(locCell, `Last used ${displayTime(invite.lastUsedAt)}`, "zeroth-row-meta");
+      }
+
+      const actionsCell = document.createElement("td");
+      actionsCell.className = "zeroth-row-actions";
+      const inspectBtn = document.createElement("button");
+      inspectBtn.className = "zeroth-action";
+      inspectBtn.type = "button";
+      inspectBtn.dataset.zerothInspectInvite = "true";
+      inspectBtn.textContent = "Locations";
+      actionsCell.appendChild(inspectBtn);
+      if (st === "active") {
+        const revokeBtn = document.createElement("button");
+        revokeBtn.className = "zeroth-action zeroth-danger";
+        revokeBtn.type = "button";
+        revokeBtn.dataset.zerothRevokeInvite = "true";
+        revokeBtn.textContent = "Revoke";
+        actionsCell.appendChild(revokeBtn);
+      }
+
+      row.append(codeCell, noteCell, statusCell, usesCell, locCell, actionsCell);
+      inviteRows.appendChild(row);
+    }
+  }
+
+  function inviteFilterPath() {
+    if (!inviteFilterForm) return invitesEndpoint;
+    const params = new URLSearchParams();
+    const q = inviteFilterForm.elements.q.value.trim();
+    const statusValue = inviteFilterForm.elements.status.value.trim();
+    const country = inviteFilterForm.elements.country.value.trim().toUpperCase();
+    if (q) params.set("q", q);
+    if (statusValue) params.set("status", statusValue);
+    if (country) params.set("country", country);
+    const qs = params.toString();
+    return qs ? `${invitesEndpoint}?${qs}` : invitesEndpoint;
+  }
+
+  async function loadInvites() {
+    if (!inviteRows) return;
+    const requestId = ++inviteRequestId;
+    const body = await api(inviteFilterPath());
+    if (requestId !== inviteRequestId) return;
+    renderInviteRows(body.invites || [], body.locationSummary || [], body.required);
+    status.textContent = "Connected";
+  }
+
+  async function inspectInvite(inviteId) {
+    if (!inviteDetail || !inviteRedemptionRows) return;
+    const body = await api(`${invitesEndpoint}?id=${encodeURIComponent(inviteId)}`);
+    const invite = body.invite;
+    if (!invite) return;
+    activeInviteDetail = invite;
+    inviteDetail.hidden = false;
+    const titleEl = $("zeroth-invite-detail-title");
+    if (titleEl) titleEl.textContent = `Redemption locations · ${invite.code}`;
+    const metaEl = $("zeroth-invite-detail-meta");
+    if (metaEl) {
+      const parts = [];
+      if (invite.note) parts.push(invite.note);
+      if (invite.intendedLocation) parts.push(`Target: ${invite.intendedLocation}`);
+      if (Array.isArray(invite.allowedCountries) && invite.allowedCountries.length > 0) {
+        parts.push(`Restricted to: ${invite.allowedCountries.join(", ")}`);
+      }
+      const maxLabel = invite.maxUses === null || invite.maxUses === undefined ? "unlimited" : String(invite.maxUses);
+      parts.push(`Uses: ${invite.useCount || 0} / ${maxLabel}`);
+      metaEl.textContent = parts.join(" · ");
+    }
+    renderInviteLocationChips($("zeroth-invite-detail-locations"), null, body.locationSummary || []);
+    inviteRedemptionRows.replaceChildren();
+    const redemptions = Array.isArray(body.redemptions) ? body.redemptions : [];
+    if (redemptions.length === 0) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 6;
+      cell.className = "zeroth-empty";
+      cell.textContent = "No redemptions recorded for this invite code yet.";
+      row.appendChild(cell);
+      inviteRedemptionRows.appendChild(row);
+    } else {
+      for (const r of redemptions) {
+        const row = document.createElement("tr");
+        const acct = document.createElement("td");
+        setText(acct, r.email || "No email", "zeroth-row-title");
+        if (r.userId) setText(acct, r.userId, "zeroth-row-meta zeroth-code");
+
+        const method = document.createElement("td");
+        setText(method, r.authMethod || "-", "zeroth-code");
+        if (r.clientId) setText(method, r.clientId, "zeroth-row-meta zeroth-code");
+
+        const loc = document.createElement("td");
+        setText(loc, r.location || "Unknown", "zeroth-row-title");
+        const subLoc = [r.timezone, r.postalCode].filter(Boolean).join(" · ");
+        if (subLoc) setText(loc, subLoc, "zeroth-row-meta");
+
+        const coords = document.createElement("td");
+        coords.className = "zeroth-code";
+        coords.textContent = (typeof r.latitude === "number" && typeof r.longitude === "number")
+          ? `${r.latitude.toFixed(2)}, ${r.longitude.toFixed(2)}`
+          : "-";
+
+        const net = document.createElement("td");
+        const netPrimary = [r.colo ? `Edge ${r.colo}` : null, r.asOrg].filter(Boolean).join(" · ") || "-";
+        setText(net, netPrimary);
+        if (r.asn) setText(net, `AS${r.asn}`, "zeroth-row-meta zeroth-code");
+
+        const when = document.createElement("td");
+        when.textContent = displayTime(r.redeemedAt);
+
+        row.append(acct, method, loc, coords, net, when);
+        inviteRedemptionRows.appendChild(row);
+      }
+    }
+    inviteDetail.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  async function createInvite(event) {
+    event.preventDefault();
+    if (!inviteForm) return;
+    const submitBtn = $("zeroth-invite-save");
+    const data = new FormData(inviteForm);
+    const allowedRaw = String(data.get("allowedCountries") || "").trim();
+    const allowedCountries = allowedRaw
+      ? allowedRaw.split(/[\s,;]+/).map((s) => s.trim().toUpperCase()).filter(Boolean)
+      : [];
+    const maxUsesRaw = String(data.get("maxUses") || "1").trim();
+    const maxUses = Number.parseInt(maxUsesRaw, 10);
+    if (!Number.isInteger(maxUses) || maxUses < 0) {
+      throw new Error("Maximum uses must be 0 (unlimited) or a positive number.");
+    }
+    const expiresRaw = String(data.get("expiresInDays") || "").trim();
+    const expiresInDays = expiresRaw ? Number.parseInt(expiresRaw, 10) : null;
+    if (expiresInDays !== null && (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 3650)) {
+      throw new Error("Expires in days must be between 1 and 3650.");
+    }
+    const payload = {
+      code: String(data.get("code") || "").trim() || null,
+      note: String(data.get("note") || "").trim() || null,
+      intendedLocation: String(data.get("intendedLocation") || "").trim() || null,
+      allowedCountries,
+      clientId: String(data.get("clientId") || "").trim() || null,
+      maxUses,
+      expiresInDays
+    };
+    setButtonBusy(submitBtn, true, "Generating…");
+    try {
+      const body = await api(invitesEndpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const created = body && body.invite;
+      inviteForm.reset();
+      if (inviteEditor) inviteEditor.hidden = true;
+      if (created && created.code) {
+        const createdBox = $("zeroth-invite-created");
+        const createdCode = $("zeroth-invite-created-code");
+        const createdCopy = $("zeroth-invite-created-copy");
+        if (createdCode) createdCode.textContent = created.code;
+        if (createdCopy) createdCopy.dataset.zerothCopyInvite = created.code;
+        if (createdBox) createdBox.hidden = false;
+        setMessage(`Created invite code ${created.code}.`);
+      } else {
+        setMessage("Created invite code.");
+      }
+      await loadInvites();
+    } finally {
+      setButtonBusy(submitBtn, false);
+    }
+  }
+
+  async function revokeInvite(row, button) {
+    const inviteId = row.dataset.inviteId || "";
+    const code = row.dataset.inviteCode || inviteId;
+    if (!(await openConfirmDialog({
+      title: `Revoke invite code ${code}?`,
+      message: `Revoking ${code} immediately prevents any further redemptions. Previously recorded locations remain in history.`,
+      confirmLabel: "Revoke code",
+      danger: true
+    }))) return;
+    setButtonBusy(button, true, "Revoking…");
+    try {
+      await api(`${invitesEndpoint}?id=${encodeURIComponent(inviteId)}`, { method: "DELETE" });
+      setMessage(`Revoked invite code ${code}.`);
+      await loadInvites();
+      if (activeInviteDetail && activeInviteDetail.id === inviteId) {
+        await inspectInvite(inviteId);
+      }
+    } finally {
+      setButtonBusy(button, false);
+    }
+  }
+
   async function loadAdmin() {
     const dbReady = await loadDbStatus();
     await Promise.all([loadProviders(), loadLocalAuth()]);
@@ -1659,6 +1997,9 @@
     }
     await Promise.all([loadUsers(), loadEvents(), loadClients(), loadTenants()]);
     setMessage("");
+    await loadInvites().catch((error) => {
+      if (window.location.hash === "#invites" || document.querySelector("[data-zeroth-default-section='#invites']")) setMessage(error.message, true);
+    });
     // A service-client outage must not prevent other administration sections from loading.
     await loadServiceClients().catch((error) => {
       if (window.location.hash === "#service-clients" || document.querySelector("[data-zeroth-default-section='#service-clients']")) setMessage(error.message, true);
@@ -1873,6 +2214,7 @@
     renderEventRows([]);
     renderTenantRows([]);
     renderServiceRows([]);
+    renderInviteRows([], [], false);
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -2096,6 +2438,71 @@
   $("zeroth-client-reset").addEventListener("click", () => {
     resetClientForm();
   });
+
+  if (inviteForm) {
+    $("zeroth-invite-new").addEventListener("click", () => {
+      if (inviteEditor) inviteEditor.hidden = false;
+      if (inviteForm.elements.note) inviteForm.elements.note.focus();
+    });
+    $("zeroth-invites-refresh").addEventListener("click", () => loadInvites().catch((error) => setMessage(error.message, true)));
+    for (const id of ["zeroth-invite-close", "zeroth-invite-cancel"]) {
+      const btn = $(id);
+      if (btn) btn.addEventListener("click", () => { if (inviteEditor) inviteEditor.hidden = true; inviteForm.reset(); });
+    }
+    inviteForm.addEventListener("submit", (event) => createInvite(event).catch((error) => setMessage(error.message, true)));
+    const createdCopy = $("zeroth-invite-created-copy");
+    if (createdCopy) {
+      createdCopy.addEventListener("click", () => {
+        const code = createdCopy.dataset.zerothCopyInvite || "";
+        if (code) copyCodeToClipboard(code, createdCopy);
+      });
+    }
+    const detailCopy = $("zeroth-invite-detail-copy");
+    if (detailCopy) {
+      detailCopy.addEventListener("click", () => {
+        if (activeInviteDetail && activeInviteDetail.code) {
+          copyCodeToClipboard(activeInviteDetail.code, detailCopy);
+        }
+      });
+    }
+    const detailClose = $("zeroth-invite-detail-close");
+    if (detailClose) {
+      detailClose.addEventListener("click", () => {
+        if (inviteDetail) inviteDetail.hidden = true;
+        activeInviteDetail = null;
+      });
+    }
+    if (inviteFilterForm) {
+      inviteFilterForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        loadInvites().catch((error) => setMessage(error.message, true));
+      });
+      const resetFilter = $("zeroth-invites-filter-reset");
+      if (resetFilter) {
+        resetFilter.addEventListener("click", () => {
+          inviteFilterForm.reset();
+          loadInvites().catch((error) => setMessage(error.message, true));
+        });
+      }
+    }
+    if (inviteRows) {
+      inviteRows.addEventListener("click", (event) => {
+        const button = event.target instanceof Element && event.target.closest("button");
+        if (!button) return;
+        if (button.dataset.zerothCopyInvite) {
+          copyCodeToClipboard(button.dataset.zerothCopyInvite, button);
+          return;
+        }
+        const row = button.closest("tr");
+        if (!row) return;
+        if (button.dataset.zerothInspectInvite) {
+          inspectInvite(row.dataset.inviteId || "").catch((error) => setMessage(error.message, true));
+        } else if (button.dataset.zerothRevokeInvite) {
+          revokeInvite(row, button).catch((error) => setMessage(error.message, true));
+        }
+      });
+    }
+  }
 
   if (serviceForm) {
     $("zeroth-service-new").addEventListener("click", () => editServiceClient());

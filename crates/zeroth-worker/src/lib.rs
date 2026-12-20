@@ -18,6 +18,7 @@ mod enterprise_persistence_tests;
 mod enterprise_signed_tests;
 mod google_directory;
 mod google_directory_worker;
+mod invite_codes;
 mod provisioning;
 mod provisioning_admin;
 mod scim;
@@ -2778,6 +2779,10 @@ struct MagicLinkRow {
     verification_attempts: i32,
     #[serde(default)]
     same_browser: i32,
+    #[serde(default)]
+    invite_code_id: Option<String>,
+    #[serde(default)]
+    invite_location_json: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -2851,6 +2856,8 @@ struct PasswordRegisterRequest {
     return_to: Option<String>,
     #[serde(default, alias = "client_id")]
     client_id: Option<String>,
+    #[serde(default, alias = "invite_code")]
+    invite_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2877,6 +2884,8 @@ struct MagicLinkRequest {
     return_to: Option<String>,
     #[serde(default, alias = "client_id")]
     client_id: Option<String>,
+    #[serde(default, alias = "invite_code")]
+    invite_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2913,6 +2922,8 @@ struct HeadlessMagicLinkRequest {
     client_ip: Option<String>,
     #[serde(default, alias = "user_agent")]
     user_agent: Option<String>,
+    #[serde(default, alias = "invite_code")]
+    invite_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -4005,9 +4016,10 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         (Method::Get, "/admin.js") => static_text_asset(zeroth_ui::ZEROTH_CLIENTS_ADMIN_SCRIPT, "application/javascript; charset=utf-8"),
         (Method::Get, "/yl-login.js") => static_text_asset(zeroth_ui::YL_VIN_LOGIN_SCRIPT, "application/javascript; charset=utf-8"),
         (Method::Get, "/admin") => hosted_clients_admin(request, env).await,
-        (Method::Get, "/admin/clients" | "/admin/tenants" | "/admin/service-clients") => {
-            hosted_clients_admin(request, env).await
-        }
+        (
+            Method::Get,
+            "/admin/clients" | "/admin/tenants" | "/admin/service-clients" | "/admin/invites",
+        ) => hosted_clients_admin(request, env).await,
         (Method::Get, "/authorize") => authorize(request, env).await,
         (Method::Get, "/__zeroth/db/status") => d1_schema_status(request, env).await,
         (Method::Post, "/__zeroth/db/ensure") => ensure_d1_schema(request, env).await,
@@ -4016,6 +4028,11 @@ async fn handle_request(request: Request, env: Env) -> worker::Result<Response> 
         (Method::Get | Method::Post, "/service-clients") => {
             service_clients::manage(request, env).await
         }
+        (Method::Get | Method::Post | Method::Patch | Method::Delete, "/invites") => {
+            invite_codes::manage(request, env).await
+        }
+        (Method::Post, "/invites/validate") => invite_codes::validate_endpoint(request, env).await,
+        (Method::Post, "/invites/redeem") => invite_codes::redeem_endpoint(request, env).await,
         (Method::Post, "/oauth/token") => oauth_token(request, env).await,
         (Method::Post, "/oauth/revoke") => oauth_revoke(request, env).await,
         (Method::Post, "/oauth/introspect") => oauth_introspect(request, env).await,
@@ -8215,6 +8232,55 @@ async fn password_register(mut request: Request, env: Env) -> worker::Result<Res
         return oauth_error_json(&error.code, &error.description, 403);
     }
 
+    // Validate any supplied invite code and enforce invite-only signup before creating an account.
+    let request_location = invite_codes::extract_request_location(&request);
+    let raw_invite_code = body
+        .invite_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let validated_invite = if let Some(code) = raw_invite_code {
+        match invite_codes::validate_invite_code(
+            &db,
+            code,
+            Some(&client.id.0),
+            &request_location,
+            now,
+        )
+        .await?
+        {
+            Ok(row) => Some(row),
+            Err(reject) => {
+                let _ = record_audit_event(
+                    &db,
+                    &request,
+                    "invite_code.rejected",
+                    current.as_ref().map(|c| c.user.id.as_str()),
+                    Some(&client.id.0),
+                    Some(LOCAL_AUTH_PROVIDER_ID),
+                    serde_json::json!({
+                        "reason": reject.reason,
+                        "authMethod": "password_register",
+                        "location": request_location.to_audit_json(),
+                    }),
+                    now,
+                )
+                .await;
+                return oauth_error_json(reject.code, reject.message, reject.status);
+            }
+        }
+    } else {
+        None
+    };
+    let is_new_account = current.is_none() && existing_user.is_none();
+    if is_new_account && validated_invite.is_none() && invite_codes::invite_code_required(&env) {
+        return oauth_error_json(
+            "invite_code_required",
+            "An invite code is required to create a new account.",
+            403,
+        );
+    }
+
     // Create the account only after the client email-domain policy allows it, so a denied
     // registration cannot leave an orphaned user row behind.
     let registration_target = match current.as_ref() {
@@ -8261,6 +8327,25 @@ async fn password_register(mut request: Request, env: Env) -> worker::Result<Res
     let Some(user_id) = registration_target else {
         return public_response();
     };
+    if let Some(invite) = validated_invite.as_ref() {
+        if let Err(reject) = invite_codes::redeem_invite_code_by_id(
+            &db,
+            &request,
+            &invite.id,
+            &user_id,
+            Some(&email),
+            Some(&client.id.0),
+            "password_register",
+            Some(&request_location),
+            now,
+        )
+        .await?
+        {
+            if is_new_account {
+                return oauth_error_json(reject.code, reject.message, reject.status);
+            }
+        }
+    }
     upsert_local_credential(
         &db,
         &email,
@@ -8870,6 +8955,53 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
         Ok(user) => (user, false),
         Err(_) => (None, true),
     };
+    let request_location = invite_codes::extract_request_location(&request);
+    let invite_required = invite_codes::invite_code_required(&env);
+    let raw_invite_code = body
+        .invite_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let validated_invite = if let Some(code) = raw_invite_code {
+        match invite_codes::validate_invite_code(
+            &db,
+            code,
+            Some(&client.id.0),
+            &request_location,
+            now,
+        )
+        .await?
+        {
+            Ok(row) => Some(row),
+            Err(reject) => {
+                let _ = record_audit_event(
+                    &db,
+                    &request,
+                    "invite_code.rejected",
+                    user.as_ref().map(|u| u.id.as_str()),
+                    Some(&client.id.0),
+                    Some(LOCAL_AUTH_PROVIDER_ID),
+                    serde_json::json!({
+                        "reason": reject.reason,
+                        "authMethod": "magic_link",
+                        "location": request_location.to_audit_json(),
+                    }),
+                    now,
+                )
+                .await;
+                return oauth_error_json(reject.code, reject.message, reject.status);
+            }
+        }
+    } else {
+        None
+    };
+    if user.is_none() && !ambiguous_email && invite_required && validated_invite.is_none() {
+        return oauth_error_json(
+            "invite_code_required",
+            "An invite code is required to create a new account.",
+            403,
+        );
+    }
     // Defer user creation for new signups until the emailed link is confirmed so
     // unauthenticated callers cannot squat emails or pollute zeroth_users.
     let user_id = user.as_ref().map(|user| user.id.clone());
@@ -8901,9 +9033,10 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
         with_set_cookie(response, &magic_link_poll_binding_cookie(&poll_binding))
     };
 
+    let signup_allowed = (!invite_required && allow_signup) || validated_invite.is_some();
     let account_allowed = !ambiguous_email
         && (user.as_ref().is_some_and(|user| user.disabled_at.is_none())
-            || (user.is_none() && allow_signup));
+            || (user.is_none() && signup_allowed));
     if !policy_ok || !account_allowed {
         record_audit_event(
             &db,
@@ -8930,6 +9063,9 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
     let verification_code_hash = verification_code
         .as_deref()
         .map(|code| hash_magic_link_verification_code(&poll_token_hash, code));
+    let invite_location_json = validated_invite
+        .as_ref()
+        .map(|_| request_location.to_json_string());
 
     put_magic_link(
         &db,
@@ -8943,6 +9079,8 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
         now,
         audit_context.user_agent.as_deref(),
         audit_context.ip_hash.as_deref(),
+        validated_invite.as_ref().map(|inv| inv.id.as_str()),
+        invite_location_json.as_deref(),
     )
     .await?;
     let link = magic_link_url(&config, &token)?;
@@ -9163,7 +9301,37 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
     let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let (user_id, user_created) = match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
+    let invite_fallback_location = row
+        .invite_location_json
+        .as_deref()
+        .and_then(invite_codes::RequestLocation::from_json_str);
+    if let (Some(invite_code_id), None) = (row.invite_code_id.as_deref(), row.user_id.as_deref()) {
+        let live_loc = invite_codes::extract_request_location(&request);
+        let check_loc = match invite_fallback_location.as_ref() {
+            Some(fb) => live_loc.merge_fallback(fb),
+            None => live_loc,
+        };
+        let Some(invite_row) = invite_codes::get_invite_code_by_id(&db, invite_code_id).await?
+        else {
+            return oauth_error_json("invalid_invite_code", "Invite code was not recognized.", 400);
+        };
+        if let Err(reject) = invite_codes::evaluate_invite_code(
+            &invite_row,
+            Some(&row.client_id),
+            &check_loc,
+            now,
+        ) {
+            return oauth_error_json(reject.code, reject.message, reject.status);
+        }
+    }
+    let (user_id, user_created) = match ensure_magic_link_user(
+        &db,
+        &row,
+        allow_signup || row.invite_code_id.is_some(),
+        now,
+    )
+    .await?
+    {
         Ok(user) => user,
         Err(error) => return oauth_error_json("invalid_grant", error, 400),
     };
@@ -9197,6 +9365,25 @@ async fn magic_link_consume(mut request: Request, env: Env) -> worker::Result<Re
     // the magic link was requested.
     if !consume_magic_link(&db, &token_hash, &user_id, &session_id, same_browser, now).await? {
         return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
+    }
+    if let Some(invite_code_id) = row.invite_code_id.as_deref() {
+        if let Err(reject) = invite_codes::redeem_invite_code_by_id(
+            &db,
+            &request,
+            invite_code_id,
+            &user_id,
+            Some(&row.email),
+            Some(&row.client_id),
+            "magic_link",
+            invite_fallback_location.as_ref(),
+            now,
+        )
+        .await?
+        {
+            if user_created {
+                return oauth_error_json(reject.code, reject.message, reject.status);
+            }
+        }
     }
     if user_created {
         record_audit_event(
@@ -9310,7 +9497,8 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
         .prepare(
             "SELECT token_hash, poll_token_hash, email, user_id, client_id, return_to,
                     created_at, expires_at, consumed_at, consumed_session_id, ip_hash, user_agent,
-                    verification_code_hash, verification_attempts, same_browser
+                    verification_code_hash, verification_attempts, same_browser,
+                    invite_code_id, invite_location_json
              FROM zeroth_magic_links WHERE poll_token_hash = ? LIMIT 1",
         )
         .bind_refs(&args)?
@@ -9440,11 +9628,47 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
             let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
                 .map(|v| v.trim().eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            let (user_id, user_created) =
-                match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
-                    Ok(user) => user,
-                    Err(error) => return oauth_error_json("invalid_grant", error, 400),
+            let invite_fallback_location = row
+                .invite_location_json
+                .as_deref()
+                .and_then(invite_codes::RequestLocation::from_json_str);
+            if let (Some(invite_code_id), None) =
+                (row.invite_code_id.as_deref(), row.user_id.as_deref())
+            {
+                let live_loc = invite_codes::extract_request_location(&request);
+                let check_loc = match invite_fallback_location.as_ref() {
+                    Some(fb) => live_loc.merge_fallback(fb),
+                    None => live_loc,
                 };
+                let Some(invite_row) =
+                    invite_codes::get_invite_code_by_id(&db, invite_code_id).await?
+                else {
+                    return oauth_error_json(
+                        "invalid_invite_code",
+                        "Invite code was not recognized.",
+                        400,
+                    );
+                };
+                if let Err(reject) = invite_codes::evaluate_invite_code(
+                    &invite_row,
+                    Some(&row.client_id),
+                    &check_loc,
+                    now,
+                ) {
+                    return oauth_error_json(reject.code, reject.message, reject.status);
+                }
+            }
+            let (user_id, user_created) = match ensure_magic_link_user(
+                &db,
+                &row,
+                allow_signup || row.invite_code_id.is_some(),
+                now,
+            )
+            .await?
+            {
+                Ok(user) => user,
+                Err(error) => return oauth_error_json("invalid_grant", error, 400),
+            };
             if let Some(user) = get_user(&db, &user_id).await? {
                 if user.disabled_at.is_some() {
                     return oauth_error_json("invalid_request", "user is disabled", 403);
@@ -9462,6 +9686,25 @@ async fn magic_link_poll(mut request: Request, env: Env) -> worker::Result<Respo
             .await?
             {
                 return json_status(&serde_json::json!({"status": "consumed"}), 409);
+            }
+            if let Some(invite_code_id) = row.invite_code_id.as_deref() {
+                if let Err(reject) = invite_codes::redeem_invite_code_by_id(
+                    &db,
+                    &request,
+                    invite_code_id,
+                    &user_id,
+                    Some(&row.email),
+                    Some(&row.client_id),
+                    "magic_link_code",
+                    invite_fallback_location.as_ref(),
+                    now,
+                )
+                .await?
+                {
+                    if user_created {
+                        return oauth_error_json(reject.code, reject.message, reject.status);
+                    }
+                }
             }
             if user_created {
                 record_audit_event(
@@ -9889,14 +10132,62 @@ async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::
         Ok(user) => (user, false),
         Err(_) => (None, true),
     };
+    let request_location = invite_codes::extract_request_location(&request);
+    let invite_required = invite_codes::invite_code_required(&env);
+    let raw_invite_code = body
+        .invite_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let validated_invite = if let Some(code) = raw_invite_code {
+        match invite_codes::validate_invite_code(
+            &db,
+            code,
+            Some(&client.id.0),
+            &request_location,
+            now,
+        )
+        .await?
+        {
+            Ok(row) => Some(row),
+            Err(reject) => {
+                let _ = record_audit_event(
+                    &db,
+                    &request,
+                    "invite_code.rejected",
+                    user.as_ref().map(|u| u.id.as_str()),
+                    Some(&client.id.0),
+                    Some(LOCAL_AUTH_PROVIDER_ID),
+                    serde_json::json!({
+                        "reason": reject.reason,
+                        "authMethod": "headless_magic_link",
+                        "location": request_location.to_audit_json(),
+                    }),
+                    now,
+                )
+                .await;
+                return oauth_error_json(reject.code, reject.message, reject.status);
+            }
+        }
+    } else {
+        None
+    };
+    if user.is_none() && !ambiguous_email && invite_required && validated_invite.is_none() {
+        return oauth_error_json(
+            "invite_code_required",
+            "An invite code is required to create a new account.",
+            403,
+        );
+    }
     let user_id = user.as_ref().map(|user| user.id.clone());
     let token = random_token()?;
     let token_hash = hash_secret(&token);
     let poll_token = random_token()?;
     let poll_token_hash = hash_secret(&poll_token);
+    let signup_allowed = (!invite_required && allow_signup) || validated_invite.is_some();
     let account_allowed = !ambiguous_email
         && (user.as_ref().is_some_and(|user| user.disabled_at.is_none())
-            || (user.is_none() && allow_signup));
+            || (user.is_none() && signup_allowed));
     if !policy_ok || !account_allowed {
         record_audit_event(
             &db,
@@ -9939,6 +10230,9 @@ async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(|v| v.chars().take(256).collect::<String>());
+    let invite_location_json = validated_invite
+        .as_ref()
+        .map(|_| request_location.to_json_string());
 
     put_magic_link(
         &db,
@@ -9952,6 +10246,8 @@ async fn headless_magic_link_request(mut request: Request, env: Env) -> worker::
         now,
         user_agent.as_deref(),
         ip_hash.as_deref(),
+        validated_invite.as_ref().map(|inv| inv.id.as_str()),
+        invite_location_json.as_deref(),
     )
     .await?;
     let link = headless_magic_link_url(&confirm_base, &token);
@@ -10076,7 +10372,37 @@ async fn headless_magic_link_consume(mut request: Request, env: Env) -> worker::
     let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let (user_id, user_created) = match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
+    let invite_fallback_location = row
+        .invite_location_json
+        .as_deref()
+        .and_then(invite_codes::RequestLocation::from_json_str);
+    if let (Some(invite_code_id), None) = (row.invite_code_id.as_deref(), row.user_id.as_deref()) {
+        let live_loc = invite_codes::extract_request_location(&request);
+        let check_loc = match invite_fallback_location.as_ref() {
+            Some(fb) => live_loc.merge_fallback(fb),
+            None => live_loc,
+        };
+        let Some(invite_row) = invite_codes::get_invite_code_by_id(&db, invite_code_id).await?
+        else {
+            return oauth_error_json("invalid_invite_code", "Invite code was not recognized.", 400);
+        };
+        if let Err(reject) = invite_codes::evaluate_invite_code(
+            &invite_row,
+            Some(&row.client_id),
+            &check_loc,
+            now,
+        ) {
+            return oauth_error_json(reject.code, reject.message, reject.status);
+        }
+    }
+    let (user_id, user_created) = match ensure_magic_link_user(
+        &db,
+        &row,
+        allow_signup || row.invite_code_id.is_some(),
+        now,
+    )
+    .await?
+    {
         Ok(user) => user,
         Err(error) => return oauth_error_json("invalid_grant", error, 400),
     };
@@ -10103,6 +10429,25 @@ async fn headless_magic_link_consume(mut request: Request, env: Env) -> worker::
     let session_id = format!("sess_{}", random_token()?);
     if !consume_magic_link(&db, &token_hash, &user_id, &session_id, same_browser, now).await? {
         return oauth_error_json("invalid_request", "magic link is invalid or expired", 400);
+    }
+    if let Some(invite_code_id) = row.invite_code_id.as_deref() {
+        if let Err(reject) = invite_codes::redeem_invite_code_by_id(
+            &db,
+            &request,
+            invite_code_id,
+            &user_id,
+            Some(&row.email),
+            Some(&row.client_id),
+            "headless_magic_link",
+            invite_fallback_location.as_ref(),
+            now,
+        )
+        .await?
+        {
+            if user_created {
+                return oauth_error_json(reject.code, reject.message, reject.status);
+            }
+        }
     }
     if user_created {
         record_audit_event(
@@ -10202,7 +10547,8 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
         .prepare(
             "SELECT token_hash, poll_token_hash, email, user_id, client_id, return_to,
                     created_at, expires_at, consumed_at, consumed_session_id, ip_hash, user_agent,
-                    verification_code_hash, verification_attempts, same_browser
+                    verification_code_hash, verification_attempts, same_browser,
+                    invite_code_id, invite_location_json
              FROM zeroth_magic_links WHERE poll_token_hash = ? LIMIT 1",
         )
         .bind_refs(&args)?
@@ -10324,11 +10670,47 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
             let allow_signup = binding_value_from_env(&env, "MAGIC_LINK_ALLOW_SIGNUP")
                 .map(|v| v.trim().eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            let (user_id, user_created) =
-                match ensure_magic_link_user(&db, &row, allow_signup, now).await? {
-                    Ok(user) => user,
-                    Err(error) => return oauth_error_json("invalid_grant", error, 400),
+            let invite_fallback_location = row
+                .invite_location_json
+                .as_deref()
+                .and_then(invite_codes::RequestLocation::from_json_str);
+            if let (Some(invite_code_id), None) =
+                (row.invite_code_id.as_deref(), row.user_id.as_deref())
+            {
+                let live_loc = invite_codes::extract_request_location(&request);
+                let check_loc = match invite_fallback_location.as_ref() {
+                    Some(fb) => live_loc.merge_fallback(fb),
+                    None => live_loc,
                 };
+                let Some(invite_row) =
+                    invite_codes::get_invite_code_by_id(&db, invite_code_id).await?
+                else {
+                    return oauth_error_json(
+                        "invalid_invite_code",
+                        "Invite code was not recognized.",
+                        400,
+                    );
+                };
+                if let Err(reject) = invite_codes::evaluate_invite_code(
+                    &invite_row,
+                    Some(&row.client_id),
+                    &check_loc,
+                    now,
+                ) {
+                    return oauth_error_json(reject.code, reject.message, reject.status);
+                }
+            }
+            let (user_id, user_created) = match ensure_magic_link_user(
+                &db,
+                &row,
+                allow_signup || row.invite_code_id.is_some(),
+                now,
+            )
+            .await?
+            {
+                Ok(user) => user,
+                Err(error) => return oauth_error_json("invalid_grant", error, 400),
+            };
             let Some(user) = get_user(&db, &user_id).await? else {
                 return json_status(&serde_json::json!({"status": "not_found"}), 404);
             };
@@ -10347,6 +10729,25 @@ async fn headless_magic_link_poll(mut request: Request, env: Env) -> worker::Res
             .await?
             {
                 return json_status(&serde_json::json!({"status": "consumed"}), 409);
+            }
+            if let Some(invite_code_id) = row.invite_code_id.as_deref() {
+                if let Err(reject) = invite_codes::redeem_invite_code_by_id(
+                    &db,
+                    &request,
+                    invite_code_id,
+                    &user_id,
+                    Some(&row.email),
+                    Some(&row.client_id),
+                    "headless_magic_link_code",
+                    invite_fallback_location.as_ref(),
+                    now,
+                )
+                .await?
+                {
+                    if user_created {
+                        return oauth_error_json(reject.code, reject.message, reject.status);
+                    }
+                }
             }
             if user_created {
                 record_audit_event(
@@ -11012,6 +11413,9 @@ fn known_route_path(path: &str) -> bool {
             | "/tenants/google-directory-config"
             | "/tenants/google-directory-sync"
             | "/service-clients"
+            | "/invites"
+            | "/invites/validate"
+            | "/invites/redeem"
             | "/routes"
             | "/.well-known/openid-configuration"
             | "/.well-known/oauth-authorization-server"
@@ -11037,6 +11441,7 @@ fn known_route_path(path: &str) -> bool {
             | "/admin/clients"
             | "/admin/tenants"
             | "/admin/service-clients"
+            | "/admin/invites"
             | "/admin/setup"
             | "/authorize"
             | "/__zeroth/db/status"
@@ -11415,6 +11820,8 @@ async fn hosted_account(request: Request, env: Env) -> worker::Result<Response> 
         apply_client_login_method_visibility(&mut ui_config, &rc.visible_login_methods);
     }
     ui_config.show_magic_link_verification_code = magic_link_verification_code_enabled(&env);
+    ui_config.invite_code_required = invite_codes::invite_code_required(&env);
+    ui_config.show_invite_code = invite_codes::should_show_invite_code_field(&env, &db, now).await?;
 
     let mut state = ZerothUiState::new(ui_config).with_product_name(product_name_from_env(&env));
     state.show_admin_link = if let Some(current) = &current {
@@ -11510,6 +11917,10 @@ async fn hosted_clients_admin(request: Request, env: Env) -> worker::Result<Resp
                 local_auth_admin_ui_rows(&env, magic_link_delivery_status(&db).await?);
             state.tenants = tenants::list_ui(&db, &env).await?;
             state.service_clients = service_clients::list_ui(&db).await?;
+            state.invite_code_required = invite_codes::invite_code_required(&env);
+            let (invites, invite_location_stats) = invite_codes::list_ui(&db, now).await?;
+            state.invites = invites;
+            state.invite_location_stats = invite_location_stats;
             let rows = list_client_rows_for_admin(&db).await?;
             state.clients = rows
                 .into_iter()
@@ -11556,6 +11967,8 @@ async fn hosted_clients_admin(request: Request, env: Env) -> worker::Result<Resp
     let path = canonical_route_path(url.path());
     if path == "/admin/service-clients" {
         html(zeroth_ui::render_service_clients_admin_document(state))
+    } else if path == "/admin/invites" {
+        html(zeroth_ui::render_invites_admin_document(state))
     } else if path == "/admin/tenants" {
         html(render_tenants_admin_document(state))
     } else {
@@ -12023,6 +12436,8 @@ async fn hosted_session_login_document(
     });
     apply_client_login_method_visibility(&mut ui_config, &registered_client.visible_login_methods);
     ui_config.show_magic_link_verification_code = magic_link_verification_code_enabled(env);
+    ui_config.invite_code_required = invite_codes::invite_code_required(env);
+    ui_config.show_invite_code = invite_codes::should_show_invite_code_field(env, db, now).await?;
     let target_url = ui_config.return_to.clone();
 
     let mut state = themed_login_state(
@@ -12088,6 +12503,8 @@ async fn hosted_authorization_document(
     });
     apply_client_login_method_visibility(&mut ui_config, &registered_client.visible_login_methods);
     ui_config.show_magic_link_verification_code = magic_link_verification_code_enabled(env);
+    ui_config.invite_code_required = invite_codes::invite_code_required(env);
+    ui_config.show_invite_code = invite_codes::should_show_invite_code_field(env, db, now).await?;
     let target_url = ui_config
         .return_to
         .clone()
@@ -15017,11 +15434,15 @@ async fn put_magic_link(
     now: i32,
     user_agent: Option<&str>,
     ip_hash: Option<&str>,
+    invite_code_id: Option<&str>,
+    invite_location_json: Option<&str>,
 ) -> worker::Result<()> {
     let verification_code_hash = d1_optional_text(verification_code_hash);
     let user_id = d1_optional_text(user_id);
     let user_agent = d1_optional_text(user_agent);
     let ip_hash = d1_optional_text(ip_hash);
+    let invite_code_id = d1_optional_text(invite_code_id);
+    let invite_location_json = d1_optional_text(invite_location_json);
     let args = [
         worker::d1::D1Type::Text(token_hash),
         worker::d1::D1Type::Text(poll_token_hash),
@@ -15034,12 +15455,15 @@ async fn put_magic_link(
         worker::d1::D1Type::Integer(now + MAGIC_LINK_TTL_SECONDS),
         ip_hash,
         user_agent,
+        invite_code_id,
+        invite_location_json,
     ];
     db.prepare(
         "INSERT INTO zeroth_magic_links (
              token_hash, poll_token_hash, verification_code_hash, email, user_id, client_id,
-             return_to, created_at, expires_at, ip_hash, user_agent
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             return_to, created_at, expires_at, ip_hash, user_agent, invite_code_id,
+             invite_location_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind_refs(&args)?
     .run()
@@ -15056,7 +15480,8 @@ async fn get_magic_link(
     db.prepare(
         "SELECT token_hash, poll_token_hash, email, user_id, client_id, return_to, created_at,
                 expires_at, consumed_at, consumed_session_id, ip_hash, user_agent,
-                verification_code_hash, verification_attempts, same_browser
+                verification_code_hash, verification_attempts, same_browser,
+                invite_code_id, invite_location_json
          FROM zeroth_magic_links
          WHERE token_hash = ?
          LIMIT 1",
@@ -18651,6 +19076,7 @@ fn return_to_is_hosted_url(url: &url::Url, issuer_base_url: Option<&str>) -> boo
                 | "/admin/clients"
                 | "/admin/tenants"
                 | "/admin/service-clients"
+                | "/admin/invites"
                 | "/admin/setup"
                 | "/audit"
                 | "/authorize"
@@ -24321,6 +24747,8 @@ fn cors_path(path: &str) -> bool {
             | "/magic-link/confirm"
             | "/magic-links/consume"
             | "/magic-links/poll"
+            | "/invites/validate"
+            | "/invites/redeem"
             | "/validate"
             | "/logout"
     )
@@ -24352,6 +24780,7 @@ fn cors_method_allowed(path: &str, method: &str) -> bool {
         "/magic-link/confirm" => method == "GET",
         "/magic-links/consume" => method == "POST",
         "/magic-links/poll" => method == "POST",
+        "/invites/validate" | "/invites/redeem" => method == "POST",
         "/sessions" => method == "GET" || method == "DELETE",
         "/logout" => method == "GET" || method == "POST",
         _ => false,
@@ -26998,6 +27427,14 @@ impl ClientManagementError {
         }
     }
 
+    fn conflict(description: impl Into<String>) -> Self {
+        Self {
+            code: "conflict".to_owned(),
+            description: description.into(),
+            status: 409,
+        }
+    }
+
     fn payload_too_large(description: impl Into<String>) -> Self {
         Self {
             code: "invalid_request".to_owned(),
@@ -27996,6 +28433,8 @@ mod tests {
             verification_code_hash: Some("hash".to_owned()),
             verification_attempts: 0,
             same_browser: 0,
+            invite_code_id: None,
+            invite_location_json: None,
         };
         // Verification code disabled (default): tapping on phone logs in any waiting device.
         assert!(should_allow_magic_link_poll_without_code(&base, false));
@@ -31922,6 +32361,10 @@ mod tests {
         assert!(known_route_path("/v1/headless/magic-links/request"));
         assert!(known_route_path("/v1/headless/magic-links/consume"));
         assert!(known_route_path("/v1/headless/magic-links/poll"));
+        assert!(known_route_path("/invites"));
+        assert!(known_route_path("/invites/validate"));
+        assert!(known_route_path("/invites/redeem"));
+        assert!(known_route_path("/admin/invites"));
         assert!(known_route_path("/.well-known/assetlinks.json"));
         assert!(!known_route_path("/admin/users/export"));
         assert!(!known_route_path("/api/client-branding"));

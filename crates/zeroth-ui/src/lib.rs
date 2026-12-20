@@ -5,6 +5,9 @@
 
 use leptos::prelude::*;
 
+mod invites;
+pub use invites::{InviteCodeAdminUi, InviteLocationStatUi};
+use invites::InvitesAdminPanel;
 mod provisioning;
 use provisioning::TenantProvisioningPanel;
 mod service_clients;
@@ -105,6 +108,18 @@ body {
 
 .yl-login-email input::placeholder {
   color: #6e6e73;
+}
+
+.yl-login-email input.yl-login-invite-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.yl-login-email input.yl-login-invite-input::placeholder {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  letter-spacing: normal;
+  text-transform: none;
 }
 
 .yl-login-email button,
@@ -369,6 +384,8 @@ pub const YL_VIN_LOGIN_SCRIPT: &str = r#"
         clientId: String(data.get("clientId") || "").trim(),
         returnTo: String(data.get("returnTo") || "").trim()
       };
+      const inviteCode = String(data.get("inviteCode") || "").trim();
+      if (inviteCode) payload.inviteCode = inviteCode;
       const button = form.querySelector("button[type='submit']");
       const originalLabel = button ? button.textContent : "";
       if (button) {
@@ -2117,6 +2134,24 @@ textarea:focus-visible {
   }
 }
 
+.zeroth-invite-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.zeroth-invite-input::placeholder {
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.zeroth-profile-invite-section {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--z-line);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -2149,6 +2184,8 @@ pub struct ZerothUiConfig {
     pub show_passkey_login: bool,
     pub show_magic_link_login: bool,
     pub show_magic_link_verification_code: bool,
+    pub show_invite_code: bool,
+    pub invite_code_required: bool,
 }
 
 impl ZerothUiConfig {
@@ -2175,6 +2212,8 @@ impl ZerothUiConfig {
             show_passkey_login: false,
             show_magic_link_login: false,
             show_magic_link_verification_code: false,
+            show_invite_code: false,
+            invite_code_required: false,
         }
     }
 }
@@ -2520,6 +2559,9 @@ pub struct ClientsAdminUiState {
     pub events: Vec<EventAdminUi>,
     pub tenants: Vec<TenantAdminUi>,
     pub service_clients: Vec<ServiceClientAdminUi>,
+    pub invites: Vec<InviteCodeAdminUi>,
+    pub invite_location_stats: Vec<InviteLocationStatUi>,
+    pub invite_code_required: bool,
     pub initial_section: String,
 }
 
@@ -2541,6 +2583,9 @@ impl ClientsAdminUiState {
             events: Vec::new(),
             tenants: Vec::new(),
             service_clients: Vec::new(),
+            invites: Vec::new(),
+            invite_location_stats: Vec::new(),
+            invite_code_required: false,
             initial_section: "#overview".to_owned(),
         }
     }
@@ -2576,6 +2621,9 @@ pub type TenantsAdminUiState = ClientsAdminUiState;
 
 /// Service identities use the same deployment administration shell.
 pub type ServiceClientsAdminUiState = ClientsAdminUiState;
+
+/// Invite code management uses the same deployment administration shell.
+pub type InvitesAdminUiState = ClientsAdminUiState;
 
 /// Complete state for the default Zeroth UI.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2748,6 +2796,22 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
             } else {
                 ""
             };
+            let invite_field_html = if config.show_invite_code || config.invite_code_required {
+                let placeholder = if config.invite_code_required {
+                    "Invite code (new accounts)"
+                } else {
+                    "Invite code (optional)"
+                };
+                format!(
+                    concat!(
+                        "<label for=\"zeroth-invite-code\">Invite code</label>",
+                        "<input id=\"zeroth-invite-code\" class=\"yl-login-invite-input\" name=\"inviteCode\" type=\"text\" autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" maxlength=\"36\" placeholder=\"{}\">"
+                    ),
+                    placeholder
+                )
+            } else {
+                String::new()
+            };
             format!(
                 concat!(
                     "<div id=\"zeroth-yl-alert\" class=\"yl-login-alert\" role=\"alert\" hidden></div>",
@@ -2756,6 +2820,7 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
                     "<input type=\"hidden\" name=\"returnTo\" value=\"{}\">",
                     "<label for=\"zeroth-magic-email\">Email</label>",
                     "<input id=\"zeroth-magic-email\" name=\"email\" type=\"email\" autocomplete=\"email\" inputmode=\"email\" placeholder=\"Email\" required>",
+                    "{}",
                     "<button type=\"submit\">Continue with email</button></form>",
                     "<div id=\"zeroth-magic-link-waiting\" class=\"yl-login-waiting\" hidden>",
                     "<p role=\"status\" aria-live=\"polite\">{}</p>",
@@ -2765,6 +2830,7 @@ fn render_yl_vin_login_html(state: &ZerothUiState) -> String {
                 escape_text(&action),
                 escape_text(&config.client_id),
                 escape_text(return_to),
+                invite_field_html,
                 waiting_copy,
                 code_form_html
             )
@@ -2808,6 +2874,12 @@ pub fn render_tenants_admin_document(mut state: TenantsAdminUiState) -> String {
 /// Renders machine identity management with its section selected on first load.
 pub fn render_service_clients_admin_document(mut state: ServiceClientsAdminUiState) -> String {
     state.initial_section = "#service-clients".to_owned();
+    render_clients_admin_document(state)
+}
+
+/// Renders invite code management with its section selected on first load.
+pub fn render_invites_admin_document(mut state: InvitesAdminUiState) -> String {
+    state.initial_section = "#invites".to_owned();
     render_clients_admin_document(state)
 }
 
@@ -2887,6 +2959,13 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     let passkeys_action = endpoint_url(&config, "/passkeys");
     let password_change_action = endpoint_url(&config, "/password/change");
     let delete_account_action = endpoint_url(&config, "/account");
+    let invite_redeem_action = endpoint_url(&config, "/invites/redeem");
+    let show_invite_field = config.show_invite_code || config.invite_code_required;
+    let invite_field_label = if config.invite_code_required {
+        "Invite code (required for new accounts)"
+    } else {
+        "Invite code (optional)"
+    };
     let csrf_token = config.csrf_token.clone().unwrap_or_default();
     let signed_in_account_mode = signed_in && config.link_identities;
     let signed_in_login_flow = signed_in && !config.link_identities;
@@ -3079,6 +3158,22 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                         </div>
                         <button class="zeroth-action zeroth-primary" type="submit">{magic_link_submit_label}</button>
                     </div>
+                    {show_invite_field.then(|| view! {
+                        <div class="zeroth-field">
+                            <label for="zeroth-invite-code">{invite_field_label}</label>
+                            <input
+                                id="zeroth-invite-code"
+                                class="zeroth-invite-input"
+                                name="inviteCode"
+                                type="text"
+                                autocomplete="off"
+                                autocapitalize="characters"
+                                spellcheck="false"
+                                maxlength="36"
+                                placeholder="XXXX-XXXX"
+                            />
+                        </div>
+                    })}
                 </form>
                 <div id="zeroth-magic-link-waiting" hidden=true class="zeroth-magic-waiting">
                     <p id="zeroth-magic-link-waiting-text" class="zeroth-row-meta" role="status" aria-live="polite" data-default-text=magic_link_waiting_copy>{magic_link_waiting_copy}</p>
@@ -3409,6 +3504,31 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                                         <button class="zeroth-action zeroth-primary" type="submit" disabled=!signed_in>"Save profile"</button>
                                     </div>
                                 </form>
+                                {(signed_in && show_invite_field).then(|| view! {
+                                    <div class="zeroth-profile-invite-section">
+                                        <form id="zeroth-invite-redeem-form" class="zeroth-form" method="post" action=invite_redeem_action.clone()>
+                                            <input type="hidden" name="_csrf" value=csrf_token.clone() />
+                                            <div class="zeroth-login-actions">
+                                                <div class="zeroth-field">
+                                                    <label for="zeroth-account-invite-code">"Redeem invite code"</label>
+                                                    <input
+                                                        id="zeroth-account-invite-code"
+                                                        class="zeroth-invite-input"
+                                                        name="code"
+                                                        type="text"
+                                                        autocomplete="off"
+                                                        autocapitalize="characters"
+                                                        spellcheck="false"
+                                                        maxlength="36"
+                                                        placeholder="XXXX-XXXX"
+                                                        required=true
+                                                    />
+                                                </div>
+                                                <button class="zeroth-action" type="submit">"Redeem code"</button>
+                                            </div>
+                                        </form>
+                                    </div>
+                                })}
                             </div>
                         </section>
 
@@ -3509,11 +3629,19 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
         events,
         tenants,
         service_clients,
+        invites,
+        invite_location_stats,
+        invite_code_required,
         initial_section,
     } = state;
     let client_count = clients.len().to_string();
     let user_count = users.len().to_string();
     let event_count = events.len().to_string();
+    let active_invite_count = invites
+        .iter()
+        .filter(|invite| invite.status.eq_ignore_ascii_case("active"))
+        .count()
+        .to_string();
     let user_count_label = format!("{user_count} users");
     let event_count_label = format!("{event_count} events");
     let client_count_label = format!("{client_count} clients");
@@ -3541,6 +3669,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
         })
         .collect_view();
     let service_client_tenants = tenants.clone();
+    let invite_clients = clients.clone();
     let tenant_rows = tenants.into_iter().map(tenant_admin_row).collect_view();
     let user_rows = users.into_iter().map(user_admin_row).collect_view();
     let event_rows = events.into_iter().map(event_admin_row).collect_view();
@@ -3549,12 +3678,15 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
     let tenant_initial = initial_section == "#tenants";
     let service_clients_initial = initial_section == "#service-clients";
     let clients_initial = initial_section == "#clients";
+    let invites_initial = initial_section == "#invites";
     let initial_title = if tenant_initial {
         "Tenants"
     } else if service_clients_initial {
         "Service clients"
     } else if clients_initial {
         "Applications"
+    } else if invites_initial {
+        "Invites"
     } else {
         "Overview"
     };
@@ -3581,9 +3713,10 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                 </div>
                 <nav class="zeroth-nav" aria-label="Management sections" data-zeroth-section-nav="true" data-zeroth-tabs="true" data-zeroth-default-section=initial_section>
                     <div class="zeroth-nav-section">"Workspace"</div>
-                    <a href="#overview" aria-current=(!tenant_initial && !service_clients_initial && !clients_initial).then_some("page")>"Overview"</a>
+                    <a href="#overview" aria-current=(!tenant_initial && !service_clients_initial && !clients_initial && !invites_initial).then_some("page")>"Overview"</a>
                     <div class="zeroth-nav-section">"User Management"</div>
                     <a href="#users">"Users"</a>
+                    <a href="#invites" aria-current=invites_initial.then_some("page")>"Invites"</a>
                     <a href="#tenants" aria-current=tenant_initial.then_some("page")>"Tenants"</a>
                     <div class="zeroth-nav-section">"Applications"</div>
                     <a href="#clients" aria-current=clients_initial.then_some("page")>"Applications"</a>
@@ -3655,9 +3788,9 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                         <div class="zeroth-metric-meta">"Recent audit entries"</div>
                     </div>
                     <div class="zeroth-metric">
-                        <div class="zeroth-metric-label">"Status"</div>
-                        <div class="zeroth-metric-value">"Alpha"</div>
-                        <div class="zeroth-metric-meta">"Public preview"</div>
+                        <div class="zeroth-metric-label">"Invite codes"</div>
+                        <div class="zeroth-metric-value" id="zeroth-metric-invites">{active_invite_count}</div>
+                        <div class="zeroth-metric-meta">"Active codes with location tracking"</div>
                     </div>
                 </section>
 
@@ -3850,6 +3983,13 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                             <div class="zeroth-table-scroll"><table class="zeroth-table"><thead><tr><th>"Recorded event"</th><th>"Actor / subject"</th><th>"Tenant / application"</th><th>"Outcome"</th><th>"Evidence"</th></tr></thead><tbody id="zeroth-event-rows">{event_rows}</tbody></table></div>
                             <div class="zeroth-pagination"><span id="zeroth-events-page-status" role="status">"Latest loaded events"</span><div class="zeroth-actions"><button class="zeroth-action" id="zeroth-events-latest" type="button">"Back to latest"</button><button class="zeroth-action" id="zeroth-events-next" type="button" disabled=true>"Older events →"</button></div></div>
                         </section>
+
+                        <InvitesAdminPanel
+                            invites=invites
+                            location_stats=invite_location_stats
+                            clients=invite_clients
+                            invite_code_required=invite_code_required
+                        />
 
                         <ServiceClientsAdminPanel clients=service_clients tenants=service_client_tenants />
 
@@ -5505,6 +5645,10 @@ document.addEventListener("submit", async (event) => {
       clientId: String(data.get("clientId") || "").trim(),
       returnTo: String(data.get("returnTo") || "").trim()
     };
+    const inviteCode = String(data.get("inviteCode") || "").trim();
+    if (inviteCode) {
+      payload.inviteCode = inviteCode;
+    }
     if (mode !== "magic-link") {
       payload.password = String(data.get("password") || "");
     }
@@ -5551,6 +5695,54 @@ document.addEventListener("submit", async (event) => {
       });
     } catch (error) {
       zerothShowBanner(error instanceof Error ? error.message : "Network error during sign in", { error: true });
+    } finally {
+      zerothSetBusy(submitButton, false);
+    }
+    return;
+  }
+
+  if (form.id === "zeroth-invite-redeem-form") {
+    event.preventDefault();
+    zerothShowBanner("");
+    const data = new FormData(form);
+    const code = String(data.get("code") || "").trim();
+    if (!code) {
+      zerothShowBanner("Enter an invite code.", { error: true });
+      return;
+    }
+    const headers = {
+      "Accept": "application/json",
+      "Content-Type": "application/json"
+    };
+    const csrf = zerothCsrfToken(form);
+    if (csrf) headers["X-Zeroth-CSRF"] = csrf;
+    zerothSetBusy(submitButton, true, "Redeeming…");
+    try {
+      const response = await fetch(form.action, {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: JSON.stringify({ code })
+      });
+      let body = {};
+      try { body = await response.json(); } catch (_) {}
+      if (response.ok) {
+        form.reset();
+        const where = body.location && body.location.summary ? ` (${body.location.summary})` : "";
+        zerothShowBanner(
+          body.alreadyRedeemed
+            ? `Invite code ${body.code || code} was already redeemed on your account.`
+            : `Invite code ${body.code || code} redeemed${where}.`,
+          { error: false }
+        );
+        return;
+      }
+      zerothShowBanner(zerothErrorMessage(body, "Could not redeem invite code."), {
+        error: true,
+        reauth: body && body.error === "reauth_required"
+      });
+    } catch (error) {
+      zerothShowBanner(error instanceof Error ? error.message : "Network error", { error: true });
     } finally {
       zerothSetBusy(submitButton, false);
     }
@@ -6684,6 +6876,42 @@ mod tests {
         assert!(!doc.contains(r#"<span class="zeroth-mark">Z</span>"#));
         assert!(!doc.contains(r#"<span class="zeroth-brand-subtitle">Identity</span>"#));
         assert!(doc.contains("zeroth-mark-img"));
+    }
+
+    #[test]
+    fn invite_code_field_renders_on_login_surfaces_without_links() {
+        let mut config = ZerothUiConfig::new(
+            "https://id.wavey.baby",
+            "wavey-baby",
+            "https://wavey.baby/auth/callback",
+        );
+        config.show_magic_link_login = true;
+        config.show_invite_code = true;
+        config.invite_code_required = true;
+
+        let mut yl_state = ZerothUiState::new(config.clone())
+            .with_product_name("wavey.baby")
+            .with_theme(ZerothUiTheme {
+                login_style: Some("yl-vin".to_owned()),
+                ..ZerothUiTheme::default()
+            });
+        yl_state.providers.clear();
+        let yl_html = render_account_html(yl_state);
+        assert!(yl_html.contains("id=\"zeroth-invite-code\""));
+        assert!(yl_html.contains("name=\"inviteCode\""));
+        assert!(yl_html.contains("Invite code (new accounts)"));
+        assert!(!yl_html.contains("/invite/"));
+        assert!(YL_VIN_LOGIN_SCRIPT.contains("payload.inviteCode = inviteCode"));
+
+        config.invite_code_required = false;
+        let standard_state = ZerothUiState::new(config);
+        let standard_html = render_account_html(standard_state);
+        assert!(standard_html.contains("id=\"zeroth-invite-code\""));
+        assert!(standard_html.contains("Invite code (optional)"));
+        assert!(standard_html.contains("placeholder=\"XXXX-XXXX\""));
+        assert!(ZEROTH_UI_SCRIPT.contains("payload.inviteCode = inviteCode"));
+        assert!(ZEROTH_UI_SCRIPT.contains("zeroth-invite-redeem-form"));
+        assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("const invitesEndpoint = \"/invites\";"));
     }
 
     fn query(url: &Url, key: &str) -> Option<String> {

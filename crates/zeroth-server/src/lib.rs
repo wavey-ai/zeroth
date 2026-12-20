@@ -59,6 +59,30 @@ pub const ROUTES: &[Route] = &[
     },
     Route {
         method: "GET",
+        path: "/invites",
+    },
+    Route {
+        method: "POST",
+        path: "/invites",
+    },
+    Route {
+        method: "PATCH",
+        path: "/invites",
+    },
+    Route {
+        method: "DELETE",
+        path: "/invites",
+    },
+    Route {
+        method: "POST",
+        path: "/invites/validate",
+    },
+    Route {
+        method: "POST",
+        path: "/invites/redeem",
+    },
+    Route {
+        method: "GET",
         path: "/users",
     },
     Route {
@@ -152,6 +176,10 @@ pub const ROUTES: &[Route] = &[
     Route {
         method: "GET",
         path: "/admin/service-clients",
+    },
+    Route {
+        method: "GET",
+        path: "/admin/invites",
     },
     Route {
         method: "GET",
@@ -633,6 +661,13 @@ mod tests {
             ("GET", "/magic-link/confirm"),
             ("POST", "/magic-links/consume"),
             ("POST", "/magic-links/poll"),
+            ("GET", "/invites"),
+            ("POST", "/invites"),
+            ("PATCH", "/invites"),
+            ("DELETE", "/invites"),
+            ("POST", "/invites/validate"),
+            ("POST", "/invites/redeem"),
+            ("GET", "/admin/invites"),
         ] {
             assert!(ROUTES
                 .iter()

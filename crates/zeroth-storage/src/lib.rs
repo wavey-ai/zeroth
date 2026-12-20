@@ -213,6 +213,12 @@ pub mod migrations {
         sql: include_str!("../migrations/0021_client_origins.sql"),
     };
 
+    pub const INVITE_CODES: Migration = Migration {
+        version: 22,
+        name: "invite_codes",
+        sql: include_str!("../migrations/0022_invite_codes.sql"),
+    };
+
     pub const ALL: &[Migration] = &[
         INIT,
         PASSKEYS,
@@ -235,6 +241,7 @@ pub mod migrations {
         PASSWORD_RESETS,
         MAGIC_LINK_VERIFICATION_CODE,
         CLIENT_ORIGINS,
+        INVITE_CODES,
     ];
 }
 
@@ -272,6 +279,8 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "zeroth_service_assertions",
     "zeroth_service_tokens",
     "zeroth_password_resets",
+    "zeroth_invite_codes",
+    "zeroth_invite_code_redemptions",
 ];
 
 pub mod compatibility {
@@ -442,6 +451,16 @@ pub mod compatibility {
         name: "same_browser",
         definition: "INTEGER NOT NULL DEFAULT 0",
     };
+    pub const MAGIC_LINK_INVITE_CODE_ID: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_magic_links",
+        name: "invite_code_id",
+        definition: "TEXT",
+    };
+    pub const MAGIC_LINK_INVITE_LOCATION_JSON: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_magic_links",
+        name: "invite_location_json",
+        definition: "TEXT",
+    };
     pub const USER_PASSKEY_USER_HANDLE: CompatibilityColumn = CompatibilityColumn {
         table: "zeroth_users",
         name: "passkey_user_handle",
@@ -583,6 +602,8 @@ pub mod compatibility {
         MAGIC_LINK_VERIFICATION_CODE_HASH,
         MAGIC_LINK_VERIFICATION_ATTEMPTS,
         MAGIC_LINK_SAME_BROWSER,
+        MAGIC_LINK_INVITE_CODE_ID,
+        MAGIC_LINK_INVITE_LOCATION_JSON,
         PASSKEY_CREDENTIAL_USER_HANDLE,
         PASSKEY_CREDENTIAL_PUBLIC_KEY_ALG,
         PASSKEY_CREDENTIAL_TRANSPORTS,
@@ -678,6 +699,7 @@ mod tests {
                 && *table != "zeroth_tenant_audit_readers"
                 && *table != "zeroth_audit_write_guards"
                 && *table != "zeroth_password_resets"
+                && !table.starts_with("zeroth_invite_")
         }) {
             assert!(sql.contains(table), "missing table {table}");
         }
@@ -1190,5 +1212,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (Some("code_hash".to_owned()), 0, 0));
+    }
+
+    #[test]
+    fn invite_codes_migration_tracks_codes_and_redemption_locations() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for migration in migrations::ALL {
+            for statement in migration.statements() {
+                conn.execute(statement, []).unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO zeroth_users (id, created_at, updated_at) VALUES ('usr_1', 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO zeroth_invite_codes (
+                 id, code_hash, code_display, note, intended_location, allowed_countries_json,
+                 max_uses, use_count, created_at, updated_at
+             ) VALUES ('inv_1', 'hash_1', 'K7M9-P4R2', 'London showcase', 'London, GB', '[\"GB\"]', 5, 1, 100, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO zeroth_invite_code_redemptions (
+                 id, invite_code_id, user_id, email, auth_method, country, region, city, timezone,
+                 latitude, longitude, colo, redeemed_at
+             ) VALUES ('invr_1', 'inv_1', 'usr_1', 'alice@example.com', 'magic_link', 'GB', 'England', 'London', 'Europe/London', 51.51, -0.13, 'LHR', 120)",
+            [],
+        )
+        .unwrap();
+        // Deduplicates per (invite_code_id, user_id)
+        assert!(conn
+            .execute(
+                "INSERT INTO zeroth_invite_code_redemptions (
+                     id, invite_code_id, user_id, email, auth_method, redeemed_at
+                 ) VALUES ('invr_dup', 'inv_1', 'usr_1', 'alice@example.com', 'magic_link', 125)",
+                [],
+            )
+            .is_err());
+        // Deleting a user retains redemption location history with user_id = NULL
+        conn.execute("DELETE FROM zeroth_users WHERE id = 'usr_1'", [])
+            .unwrap();
+        let retained: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT user_id, city, country FROM zeroth_invite_code_redemptions WHERE id = 'invr_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            retained,
+            (None, Some("London".to_owned()), Some("GB".to_owned()))
+        );
     }
 }

@@ -114,3 +114,15 @@
 .zeroth-service-jwks { width: 100%; resize: vertical; line-height: 1.6; min-height: 200px; }
 .zeroth-service-revocation .zeroth-help { max-width: 85ch; }
 @media(max-width:600px) { .zeroth-service-intro { grid-template-columns: minmax(0, 1fr); } .zeroth-admin #service-clients > .zeroth-panel-header { align-items: flex-start; flex-direction: column; gap: 14px; } }
+.zeroth-invite-created { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; margin-bottom: 18px; padding: 14px 16px; border: 1px solid #8fd19e; border-left: 3px solid var(--z-green); border-radius: 7px; background: #f0fdf4; }
+.zeroth-invite-created-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.zeroth-invite-code-large { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 20px; font-weight: 800; letter-spacing: 0.12em; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--z-line); background: #ffffff; color: var(--z-ink); }
+.zeroth-invite-code-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.zeroth-invite-code-badge { font-weight: 700; font-size: 13px; letter-spacing: 0.08em; padding: 3px 8px; border-radius: 5px; border: 1px solid var(--z-line); background: #f8fafc; }
+.zeroth-invite-locations-bar { margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--z-line); }
+.zeroth-invite-loc-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.zeroth-invite-loc-chip { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--z-line); background: #f8fafc; font-size: 12px; font-weight: 600; color: var(--z-text); }
+.zeroth-invite-filters { margin-bottom: 0; }
+.zeroth-invite-filter-actions { align-self: end; }
+.zeroth-admin #invites .zeroth-table { min-width: 920px; }
+@media(max-width:600px) { .zeroth-admin #invites > .zeroth-panel-header { align-items: flex-start; flex-direction: column; gap: 14px; } }
