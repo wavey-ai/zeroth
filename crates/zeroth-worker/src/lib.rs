@@ -8889,16 +8889,30 @@ async fn evm_wallet_verify(mut request: Request, env: Env) -> worker::Result<Res
 async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Response> {
     let url = request.url()?;
     let config = server_config(&env, &url);
+    let origin = request_origin_for_config(&request, &config)?;
     let db = env.d1(D1_BINDING)?;
+    if let Err(error) = validate_any_client_cors_origin(&db, origin.as_deref()).await? {
+        return oauth_error_json("invalid_request", error, 403);
+    }
     let now = unix_timestamp_seconds();
     let rate_limit_key = rate_limit_key_from_env(&env).map_err(worker_error)?;
     let body = match local_auth_body_from_request::<MagicLinkRequest>(&mut request).await {
         Ok(body) => body,
-        Err(error) => return oauth_error_json("invalid_request", error, 400),
+        Err(error) => {
+            return with_cors_actual_headers(
+                oauth_error_json("invalid_request", error, 400)?,
+                origin.as_deref(),
+            );
+        }
     };
     let email = match validate_local_auth_email(&body.email) {
         Ok(email) => email,
-        Err(error) => return oauth_error_json("invalid_request", error, 400),
+        Err(error) => {
+            return with_cors_actual_headers(
+                oauth_error_json("invalid_request", error, 400)?,
+                origin.as_deref(),
+            );
+        }
     };
     let (client, return_to) = match local_auth_client_and_return_to(
         &env,
@@ -8912,7 +8926,12 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
     .await
     {
         Ok(value) => value,
-        Err(error) => return oauth_error_json("invalid_request", error, 400),
+        Err(error) => {
+            return with_cors_actual_headers(
+                oauth_error_json("invalid_request", error, 400)?,
+                origin.as_deref(),
+            );
+        }
     };
     if let Err(error) = validate_local_auth_origin(&request, &db, &client, &config).await? {
         return oauth_error_json("invalid_request", error, 403);
@@ -8947,12 +8966,18 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
     if let Some(blocked) =
         rate_limit_check_subjects(&db, &rate_limit_key, now, &rate_limit_subjects).await?
     {
-        return rate_limit_error_json(blocked.retry_after_seconds);
+        return with_cors_actual_headers(
+            rate_limit_error_json(blocked.retry_after_seconds)?,
+            origin.as_deref(),
+        );
     }
     if let Some(blocked) =
         rate_limit_increment_subjects(&db, &rate_limit_key, now, &rate_limit_subjects).await?
     {
-        return rate_limit_error_json(blocked.retry_after_seconds);
+        return with_cors_actual_headers(
+            rate_limit_error_json(blocked.retry_after_seconds)?,
+            origin.as_deref(),
+        );
     }
 
     cleanup_expired_magic_links(&db, now).await?;
@@ -8998,17 +9023,23 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
                     now,
                 )
                 .await;
-                return oauth_error_json(reject.code, reject.message, reject.status);
+                return with_cors_actual_headers(
+                    oauth_error_json(reject.code, reject.message, reject.status)?,
+                    origin.as_deref(),
+                );
             }
         }
     } else {
         None
     };
     if user.is_none() && !ambiguous_email && invite_required && validated_invite.is_none() {
-        return oauth_error_json(
-            "invite_code_required",
-            "An invite code is required to create a new account.",
-            403,
+        return with_cors_actual_headers(
+            oauth_error_json(
+                "invite_code_required",
+                "An invite code is required to create a new account.",
+                403,
+            )?,
+            origin.as_deref(),
         );
     }
     // Defer user creation for new signups until the emailed link is confirmed so
@@ -9039,7 +9070,10 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
             }),
             202,
         )?;
-        with_set_cookie(response, &magic_link_poll_binding_cookie(&poll_binding))
+        with_cors_actual_headers(
+            with_set_cookie(response, &magic_link_poll_binding_cookie(&poll_binding))?,
+            origin.as_deref(),
+        )
     };
 
     let signup_allowed = (!invite_required && allow_signup) || validated_invite.is_some();
@@ -9132,7 +9166,10 @@ async fn magic_link_request(mut request: Request, env: Env) -> worker::Result<Re
         }),
         202,
     )?;
-    with_set_cookie(response, &magic_link_poll_binding_cookie(&poll_binding))
+    with_cors_actual_headers(
+        with_set_cookie(response, &magic_link_poll_binding_cookie(&poll_binding))?,
+        origin.as_deref(),
+    )
 }
 
 #[cfg(target_arch = "wasm32")]
