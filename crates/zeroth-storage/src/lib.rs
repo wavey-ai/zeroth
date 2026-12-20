@@ -219,6 +219,12 @@ pub mod migrations {
         sql: include_str!("../migrations/0022_invite_codes.sql"),
     };
 
+    pub const INVITE_CODE_FEATURES: Migration = Migration {
+        version: 23,
+        name: "invite_code_features",
+        sql: include_str!("../migrations/0023_invite_code_features.sql"),
+    };
+
     pub const ALL: &[Migration] = &[
         INIT,
         PASSKEYS,
@@ -242,6 +248,7 @@ pub mod migrations {
         MAGIC_LINK_VERIFICATION_CODE,
         CLIENT_ORIGINS,
         INVITE_CODES,
+        INVITE_CODE_FEATURES,
     ];
 }
 
@@ -552,6 +559,16 @@ pub mod compatibility {
         name: "event_json",
         definition: "TEXT",
     };
+    pub const INVITE_CODE_FEATURES_JSON: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_invite_codes",
+        name: "features_json",
+        definition: "TEXT NOT NULL DEFAULT '[]'",
+    };
+    pub const INVITE_REDEMPTION_UNLOCKED_FEATURES_JSON: CompatibilityColumn = CompatibilityColumn {
+        table: "zeroth_invite_code_redemptions",
+        name: "unlocked_features_json",
+        definition: "TEXT NOT NULL DEFAULT '[]'",
+    };
 
     pub const TABLES: &[&str] = &[
         "zeroth_users",
@@ -565,6 +582,8 @@ pub mod compatibility {
         "zeroth_passkey_credentials",
         "zeroth_passkey_challenges",
         "zeroth_audit_events",
+        "zeroth_invite_codes",
+        "zeroth_invite_code_redemptions",
     ];
 
     pub const ALL: &[CompatibilityColumn] = &[
@@ -621,6 +640,8 @@ pub mod compatibility {
         AUDIT_REQUEST_ID,
         AUDIT_RECORDED_AT,
         AUDIT_EVENT_JSON,
+        INVITE_CODE_FEATURES_JSON,
+        INVITE_REDEMPTION_UNLOCKED_FEATURES_JSON,
     ];
 }
 
@@ -1231,16 +1252,16 @@ mod tests {
         conn.execute(
             "INSERT INTO zeroth_invite_codes (
                  id, code_hash, code_display, note, intended_location, allowed_countries_json,
-                 max_uses, use_count, created_at, updated_at
-             ) VALUES ('inv_1', 'hash_1', 'K7M9-P4R2', 'London showcase', 'London, GB', '[\"GB\"]', 5, 1, 100, 100)",
+                 features_json, max_uses, use_count, created_at, updated_at
+             ) VALUES ('inv_1', 'hash_1', 'K7M9-P4R2', 'London showcase', 'London, GB', '[\"GB\"]', '[\"pro_mastering\",\"early_access\"]', 5, 1, 100, 100)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO zeroth_invite_code_redemptions (
                  id, invite_code_id, user_id, email, auth_method, country, region, city, timezone,
-                 latitude, longitude, colo, redeemed_at
-             ) VALUES ('invr_1', 'inv_1', 'usr_1', 'alice@example.com', 'magic_link', 'GB', 'England', 'London', 'Europe/London', 51.51, -0.13, 'LHR', 120)",
+                 latitude, longitude, colo, unlocked_features_json, redeemed_at
+             ) VALUES ('invr_1', 'inv_1', 'usr_1', 'alice@example.com', 'magic_link', 'GB', 'England', 'London', 'Europe/London', 51.51, -0.13, 'LHR', '[\"pro_mastering\",\"early_access\"]', 120)",
             [],
         )
         .unwrap();
@@ -1256,16 +1277,21 @@ mod tests {
         // Deleting a user retains redemption location history with user_id = NULL
         conn.execute("DELETE FROM zeroth_users WHERE id = 'usr_1'", [])
             .unwrap();
-        let retained: (Option<String>, Option<String>, Option<String>) = conn
+        let retained: (Option<String>, Option<String>, Option<String>, String) = conn
             .query_row(
-                "SELECT user_id, city, country FROM zeroth_invite_code_redemptions WHERE id = 'invr_1'",
+                "SELECT user_id, city, country, unlocked_features_json FROM zeroth_invite_code_redemptions WHERE id = 'invr_1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
         assert_eq!(
             retained,
-            (None, Some("London".to_owned()), Some("GB".to_owned()))
+            (
+                None,
+                Some("London".to_owned()),
+                Some("GB".to_owned()),
+                "[\"pro_mastering\",\"early_access\"]".to_owned(),
+            )
         );
     }
 }

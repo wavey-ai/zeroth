@@ -12,6 +12,7 @@ pub struct InviteCodeAdminUi {
     pub note: Option<String>,
     pub intended_location: Option<String>,
     pub allowed_countries: Vec<String>,
+    pub features: Vec<String>,
     pub client_id: Option<String>,
     pub max_uses: Option<i32>,
     pub use_count: i32,
@@ -36,19 +37,22 @@ pub(super) fn InvitesAdminPanel(
     invites: Vec<InviteCodeAdminUi>,
     location_stats: Vec<InviteLocationStatUi>,
     clients: Vec<ClientAdminUi>,
+    invite_codes_enabled: bool,
     invite_code_required: bool,
 ) -> impl IntoView {
     let count = invites.len();
     let has_invites = count != 0;
     let policy_label = if invite_code_required {
-        "Required for new accounts"
+        "Enabled · Required for new accounts"
+    } else if invite_codes_enabled {
+        "Enabled · Optional during signup"
     } else {
-        "Optional on sign-up"
+        "Flag off"
     };
-    let policy_class = if invite_code_required {
+    let policy_class = if invite_codes_enabled || invite_code_required {
         "zeroth-status zeroth-status-ok"
     } else {
-        "zeroth-status"
+        "zeroth-status zeroth-status-warn"
     };
     let client_options = clients
         .iter()
@@ -106,6 +110,11 @@ pub(super) fn InvitesAdminPanel(
                 "No redemptions yet".to_owned()
             };
             let client_badge = invite.client_id.unwrap_or_default();
+            let feature_chips = invite
+                .features
+                .into_iter()
+                .map(|feat| view! { <span class="zeroth-invite-feature-chip zeroth-code">{feat}</span> })
+                .collect_view();
             let can_revoke = status_lower == "active";
             let code_attr = invite.code.clone();
             let code_for_copy = invite.code.clone();
@@ -127,6 +136,7 @@ pub(super) fn InvitesAdminPanel(
                             <div class="zeroth-row-meta">{intended_text}</div>
                         })}
                         <div class="zeroth-row-meta zeroth-code">{countries_text}</div>
+                        <div class="zeroth-invite-feature-chips">{feature_chips}</div>
                     </td>
                     <td><span class=status_class>{status_label}</span></td>
                     <td><div class="zeroth-code">{uses_label}</div></td>
@@ -234,6 +244,11 @@ pub(super) fn InvitesAdminPanel(
                                 <small>"Comma-separated 2-letter ISO country codes. Leave blank to allow redemptions from any country while still logging location."</small>
                             </div>
                             <div class="zeroth-field">
+                                <label for="zeroth-invite-features">"Unlocks features (optional)"</label>
+                                <input id="zeroth-invite-features" name="features" type="text" maxlength="512" placeholder="e.g. early_access, pro_exports" autocomplete="off" />
+                                <small>"Comma-separated feature keys unlocked on the user's account when this code is redeemed."</small>
+                            </div>
+                            <div class="zeroth-field">
                                 <label for="zeroth-invite-max-uses">"Maximum uses"</label>
                                 <input id="zeroth-invite-max-uses" name="maxUses" type="number" min="0" max="100000" value="1" required=true />
                                 <small>"Use 1 for a single-use code, or 0 for unlimited uses."</small>
@@ -334,6 +349,7 @@ mod tests {
     fn invites_admin_document_renders_codes_and_locations_without_links() {
         let mut state = InvitesAdminUiState::new("https://id.example.com")
             .with_csrf_token(Some("csrf-token".into()));
+        state.invite_codes_enabled = true;
         state.invite_code_required = true;
         state.invite_location_stats.push(InviteLocationStatUi {
             label: "London, England, GB".into(),
@@ -348,6 +364,7 @@ mod tests {
             note: Some("<script>alert(1)</script>".into()),
             intended_location: Some("London, UK".into()),
             allowed_countries: vec!["GB".into()],
+            features: vec!["early_access".into(), "pro_mastering".into()],
             client_id: Some("wavey-baby".into()),
             max_uses: Some(5),
             use_count: 2,
@@ -365,7 +382,9 @@ mod tests {
         assert!(document.contains("K7M9-P4R2"));
         assert!(document.contains("Copy code"));
         assert!(document.contains("London, England, GB"));
-        assert!(document.contains("Required for new accounts"));
+        assert!(document.contains("Enabled · Required for new accounts"));
+        assert!(document.contains("early_access"));
+        assert!(document.contains("pro_mastering"));
         assert!(document.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!document.contains("<script>alert(1)</script>"));
         assert!(!document.contains("https://id.example.com/invite/"));

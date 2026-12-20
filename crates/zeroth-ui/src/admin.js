@@ -1717,7 +1717,7 @@
     }
   }
 
-  function renderInviteRows(invites, locationSummary, required) {
+  function renderInviteRows(invites, locationSummary, required, enabled) {
     loadedInvites = Array.isArray(invites) ? invites : [];
     if (!inviteRows) return;
     inviteRows.replaceChildren();
@@ -1729,8 +1729,16 @@
     }
     const policyEl = $("zeroth-invite-policy");
     if (policyEl && typeof required === "boolean") {
-      policyEl.textContent = required ? "Required for new accounts" : "Optional on sign-up";
-      policyEl.className = required ? "zeroth-status zeroth-status-ok" : "zeroth-status";
+      if (required) {
+        policyEl.textContent = "Enabled · Required for new accounts";
+        policyEl.className = "zeroth-status zeroth-status-ok";
+      } else if (enabled) {
+        policyEl.textContent = "Enabled · Optional during signup";
+        policyEl.className = "zeroth-status zeroth-status-ok";
+      } else {
+        policyEl.textContent = "Flag off";
+        policyEl.className = "zeroth-status zeroth-status-warn";
+      }
     }
     renderInviteLocationChips($("zeroth-invite-locations"), $("zeroth-invite-locations-empty"), locationSummary);
 
@@ -1776,6 +1784,17 @@
         ? `Allowed: ${invite.allowedCountries.join(", ")}`
         : "Any country";
       setText(noteCell, allowed, "zeroth-row-meta zeroth-code");
+      if (Array.isArray(invite.features) && invite.features.length > 0) {
+        const featWrap = document.createElement("div");
+        featWrap.className = "zeroth-invite-feature-chips";
+        for (const feat of invite.features) {
+          const chip = document.createElement("span");
+          chip.className = "zeroth-invite-feature-chip zeroth-code";
+          chip.textContent = feat;
+          featWrap.appendChild(chip);
+        }
+        noteCell.appendChild(featWrap);
+      }
 
       const statusCell = document.createElement("td");
       const pill = document.createElement("span");
@@ -1838,7 +1857,7 @@
     const requestId = ++inviteRequestId;
     const body = await api(inviteFilterPath());
     if (requestId !== inviteRequestId) return;
-    renderInviteRows(body.invites || [], body.locationSummary || [], body.required);
+    renderInviteRows(body.invites || [], body.locationSummary || [], body.required, body.enabled);
     status.textContent = "Connected";
   }
 
@@ -1858,6 +1877,9 @@
       if (invite.intendedLocation) parts.push(`Target: ${invite.intendedLocation}`);
       if (Array.isArray(invite.allowedCountries) && invite.allowedCountries.length > 0) {
         parts.push(`Restricted to: ${invite.allowedCountries.join(", ")}`);
+      }
+      if (Array.isArray(invite.features) && invite.features.length > 0) {
+        parts.push(`Unlocks: ${invite.features.join(", ")}`);
       }
       const maxLabel = invite.maxUses === null || invite.maxUses === undefined ? "unlimited" : String(invite.maxUses);
       parts.push(`Uses: ${invite.useCount || 0} / ${maxLabel}`);
@@ -1884,6 +1906,9 @@
         const method = document.createElement("td");
         setText(method, r.authMethod || "-", "zeroth-code");
         if (r.clientId) setText(method, r.clientId, "zeroth-row-meta zeroth-code");
+        if (Array.isArray(r.unlockedFeatures) && r.unlockedFeatures.length > 0) {
+          setText(method, `Unlocked: ${r.unlockedFeatures.join(", ")}`, "zeroth-row-meta zeroth-code");
+        }
 
         const loc = document.createElement("td");
         setText(loc, r.location || "Unknown", "zeroth-row-title");
@@ -1920,6 +1945,10 @@
     const allowedCountries = allowedRaw
       ? allowedRaw.split(/[\s,;]+/).map((s) => s.trim().toUpperCase()).filter(Boolean)
       : [];
+    const featuresRaw = String(data.get("features") || "").trim();
+    const features = featuresRaw
+      ? featuresRaw.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : [];
     const maxUsesRaw = String(data.get("maxUses") || "1").trim();
     const maxUses = Number.parseInt(maxUsesRaw, 10);
     if (!Number.isInteger(maxUses) || maxUses < 0) {
@@ -1935,6 +1964,7 @@
       note: String(data.get("note") || "").trim() || null,
       intendedLocation: String(data.get("intendedLocation") || "").trim() || null,
       allowedCountries,
+      features,
       clientId: String(data.get("clientId") || "").trim() || null,
       maxUses,
       expiresInDays
@@ -2214,7 +2244,7 @@
     renderEventRows([]);
     renderTenantRows([]);
     renderServiceRows([]);
-    renderInviteRows([], [], false);
+    renderInviteRows([], [], false, false);
   }
 
   document.addEventListener("DOMContentLoaded", () => {

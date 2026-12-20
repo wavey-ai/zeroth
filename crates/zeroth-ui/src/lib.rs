@@ -2146,10 +2146,45 @@ textarea:focus-visible {
   text-transform: none;
 }
 
+.zeroth-login-actions.zeroth-login-stack {
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+.zeroth-invite-hint {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--z-login-muted, var(--z-muted));
+}
+
 .zeroth-profile-invite-section {
   margin-top: 20px;
   padding-top: 18px;
   border-top: 1px solid var(--z-line);
+  display: grid;
+  gap: 12px;
+}
+
+.zeroth-unlocked-features {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.zeroth-feature-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--z-line);
+  background: var(--z-bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--z-text);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2561,6 +2596,7 @@ pub struct ClientsAdminUiState {
     pub service_clients: Vec<ServiceClientAdminUi>,
     pub invites: Vec<InviteCodeAdminUi>,
     pub invite_location_stats: Vec<InviteLocationStatUi>,
+    pub invite_codes_enabled: bool,
     pub invite_code_required: bool,
     pub initial_section: String,
 }
@@ -2585,6 +2621,7 @@ impl ClientsAdminUiState {
             service_clients: Vec::new(),
             invites: Vec::new(),
             invite_location_stats: Vec::new(),
+            invite_codes_enabled: false,
             invite_code_required: false,
             initial_section: "#overview".to_owned(),
         }
@@ -2639,6 +2676,7 @@ pub struct ZerothUiState {
     pub identities: Vec<IdentityUi>,
     pub sessions: Vec<SessionUi>,
     pub applications: Vec<ApplicationUi>,
+    pub unlocked_features: Vec<String>,
 }
 
 impl ZerothUiState {
@@ -2659,6 +2697,7 @@ impl ZerothUiState {
             identities: Vec::new(),
             sessions: Vec::new(),
             applications: Vec::new(),
+            unlocked_features: Vec::new(),
         }
     }
 
@@ -2898,6 +2937,7 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
         identities,
         sessions,
         applications,
+        unlocked_features,
     } = state;
 
     let signed_in = profile.is_some();
@@ -2966,6 +3006,21 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
     } else {
         "Invite code (optional)"
     };
+    let invite_field_hint = if config.invite_code_required {
+        "Enter your invite code to create a new account. Existing accounts can leave this blank."
+    } else {
+        "Optional — leave blank to continue, or enter a code to unlock extra features."
+    };
+    let magic_actions_class = if show_invite_field {
+        "zeroth-login-actions zeroth-login-stack"
+    } else {
+        "zeroth-login-actions"
+    };
+    let has_unlocked_features = !unlocked_features.is_empty();
+    let unlocked_feature_badges = unlocked_features
+        .into_iter()
+        .map(|feat| view! { <span class="zeroth-feature-badge">{feat}</span> })
+        .collect_view();
     let csrf_token = config.csrf_token.clone().unwrap_or_default();
     let signed_in_account_mode = signed_in && config.link_identities;
     let signed_in_login_flow = signed_in && !config.link_identities;
@@ -3151,29 +3206,30 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                 <form id="zeroth-magic-link-form" class="zeroth-form zeroth-login-form" method="post" action=magic_link_action.clone() data-zeroth-local-auth="magic-link">
                     <input type="hidden" name="clientId" value=config.client_id.clone() />
                     <input type="hidden" name="returnTo" value=login_return_to.clone() />
-                    <div class="zeroth-login-actions">
+                    <div class=magic_actions_class>
                         <div class="zeroth-field">
                             <label for="zeroth-magic-email">"Email"</label>
                             <input id="zeroth-magic-email" name="email" type="email" autocomplete="username webauthn" placeholder="you@example.com" required=true />
                         </div>
+                        {show_invite_field.then(|| view! {
+                            <div class="zeroth-field">
+                                <label for="zeroth-invite-code">{invite_field_label}</label>
+                                <input
+                                    id="zeroth-invite-code"
+                                    class="zeroth-invite-input"
+                                    name="inviteCode"
+                                    type="text"
+                                    autocomplete="off"
+                                    autocapitalize="characters"
+                                    spellcheck="false"
+                                    maxlength="36"
+                                    placeholder="XXXX-XXXX"
+                                />
+                                <small class="zeroth-invite-hint">{invite_field_hint}</small>
+                            </div>
+                        })}
                         <button class="zeroth-action zeroth-primary" type="submit">{magic_link_submit_label}</button>
                     </div>
-                    {show_invite_field.then(|| view! {
-                        <div class="zeroth-field">
-                            <label for="zeroth-invite-code">{invite_field_label}</label>
-                            <input
-                                id="zeroth-invite-code"
-                                class="zeroth-invite-input"
-                                name="inviteCode"
-                                type="text"
-                                autocomplete="off"
-                                autocapitalize="characters"
-                                spellcheck="false"
-                                maxlength="36"
-                                placeholder="XXXX-XXXX"
-                            />
-                        </div>
-                    })}
                 </form>
                 <div id="zeroth-magic-link-waiting" hidden=true class="zeroth-magic-waiting">
                     <p id="zeroth-magic-link-waiting-text" class="zeroth-row-meta" role="status" aria-live="polite" data-default-text=magic_link_waiting_copy>{magic_link_waiting_copy}</p>
@@ -3504,29 +3560,37 @@ pub fn AccountApp(state: ZerothUiState) -> impl IntoView {
                                         <button class="zeroth-action zeroth-primary" type="submit" disabled=!signed_in>"Save profile"</button>
                                     </div>
                                 </form>
-                                {(signed_in && show_invite_field).then(|| view! {
+                                {(signed_in && (show_invite_field || has_unlocked_features)).then(|| view! {
                                     <div class="zeroth-profile-invite-section">
-                                        <form id="zeroth-invite-redeem-form" class="zeroth-form" method="post" action=invite_redeem_action.clone()>
-                                            <input type="hidden" name="_csrf" value=csrf_token.clone() />
-                                            <div class="zeroth-login-actions">
-                                                <div class="zeroth-field">
-                                                    <label for="zeroth-account-invite-code">"Redeem invite code"</label>
-                                                    <input
-                                                        id="zeroth-account-invite-code"
-                                                        class="zeroth-invite-input"
-                                                        name="code"
-                                                        type="text"
-                                                        autocomplete="off"
-                                                        autocapitalize="characters"
-                                                        spellcheck="false"
-                                                        maxlength="36"
-                                                        placeholder="XXXX-XXXX"
-                                                        required=true
-                                                    />
-                                                </div>
-                                                <button class="zeroth-action" type="submit">"Redeem code"</button>
+                                        {has_unlocked_features.then(|| view! {
+                                            <div class="zeroth-unlocked-features">
+                                                <span class="zeroth-row-meta">"Unlocked features:"</span>
+                                                {unlocked_feature_badges}
                                             </div>
-                                        </form>
+                                        })}
+                                        {show_invite_field.then(|| view! {
+                                            <form id="zeroth-invite-redeem-form" class="zeroth-form" method="post" action=invite_redeem_action.clone()>
+                                                <input type="hidden" name="_csrf" value=csrf_token.clone() />
+                                                <div class="zeroth-login-actions">
+                                                    <div class="zeroth-field">
+                                                        <label for="zeroth-account-invite-code">"Redeem invite code"</label>
+                                                        <input
+                                                            id="zeroth-account-invite-code"
+                                                            class="zeroth-invite-input"
+                                                            name="code"
+                                                            type="text"
+                                                            autocomplete="off"
+                                                            autocapitalize="characters"
+                                                            spellcheck="false"
+                                                            maxlength="36"
+                                                            placeholder="XXXX-XXXX"
+                                                            required=true
+                                                        />
+                                                    </div>
+                                                    <button class="zeroth-action" type="submit">"Redeem code"</button>
+                                                </div>
+                                            </form>
+                                        })}
                                     </div>
                                 })}
                             </div>
@@ -3631,6 +3695,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
         service_clients,
         invites,
         invite_location_stats,
+        invite_codes_enabled,
         invite_code_required,
         initial_section,
     } = state;
@@ -3988,6 +4053,7 @@ pub fn ClientsAdminApp(state: ClientsAdminUiState) -> impl IntoView {
                             invites=invites
                             location_stats=invite_location_stats
                             clients=invite_clients
+                            invite_codes_enabled=invite_codes_enabled
                             invite_code_required=invite_code_required
                         />
 
@@ -5729,10 +5795,13 @@ document.addEventListener("submit", async (event) => {
       if (response.ok) {
         form.reset();
         const where = body.location && body.location.summary ? ` (${body.location.summary})` : "";
+        const unlocked = Array.isArray(body.unlockedFeatures) && body.unlockedFeatures.length > 0
+          ? ` Unlocked: ${body.unlockedFeatures.join(", ")}.`
+          : "";
         zerothShowBanner(
           body.alreadyRedeemed
-            ? `Invite code ${body.code || code} was already redeemed on your account.`
-            : `Invite code ${body.code || code} redeemed${where}.`,
+            ? `Invite code ${body.code || code} was already redeemed on your account.${unlocked}`
+            : `Invite code ${body.code || code} redeemed${where}.${unlocked}`,
           { error: false }
         );
         return;
@@ -6909,6 +6978,15 @@ mod tests {
         assert!(standard_html.contains("id=\"zeroth-invite-code\""));
         assert!(standard_html.contains("Invite code (optional)"));
         assert!(standard_html.contains("placeholder=\"XXXX-XXXX\""));
+        let magic_form_html = &standard_html[standard_html.find("id=\"zeroth-magic-link-form\"").unwrap()..];
+        assert!(
+            magic_form_html.find("id=\"zeroth-magic-email\"").unwrap()
+                < magic_form_html.find("id=\"zeroth-invite-code\"").unwrap()
+        );
+        assert!(
+            magic_form_html.find("id=\"zeroth-invite-code\"").unwrap()
+                < magic_form_html.find("type=\"submit\"").unwrap()
+        );
         assert!(ZEROTH_UI_SCRIPT.contains("payload.inviteCode = inviteCode"));
         assert!(ZEROTH_UI_SCRIPT.contains("zeroth-invite-redeem-form"));
         assert!(ZEROTH_CLIENTS_ADMIN_SCRIPT.contains("const invitesEndpoint = \"/invites\";"));

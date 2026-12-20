@@ -122,6 +122,8 @@
 .zeroth-invite-locations-bar { margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--z-line); }
 .zeroth-invite-loc-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .zeroth-invite-loc-chip { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--z-line); background: #f8fafc; font-size: 12px; font-weight: 600; color: var(--z-text); }
+.zeroth-invite-feature-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.zeroth-invite-feature-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; border: 1px solid #b6d7ff; background: #eef6ff; color: #174576; font-size: 11px; font-weight: 600; }
 .zeroth-invite-filters { margin-bottom: 0; }
 .zeroth-invite-filter-actions { align-self: end; }
 .zeroth-admin #invites .zeroth-table { min-width: 920px; }

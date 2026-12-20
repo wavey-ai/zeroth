@@ -276,6 +276,113 @@ pub(crate) fn parse_allowed_countries_json(raw: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn normalize_feature_flags(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+            let clean = part.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if clean.len() > 64 {
+                return Err(format!(
+                    "Feature key '{part}' is too long (max 64 characters)."
+                ));
+            }
+            let bytes = clean.as_bytes();
+            let valid_start = bytes
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+            let valid_rest = bytes.iter().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(*b, b'_' | b'-' | b'.' | b':')
+            });
+            if !valid_start || !valid_rest {
+                return Err(format!(
+                    "Invalid feature key '{part}'. Use lowercase letters, numbers, underscores, hyphens, dots, or colons."
+                ));
+            }
+            if !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    if out.len() > 32 {
+        return Err("At most 32 unlocked features may be attached to an invite code.".to_owned());
+    }
+    out.sort();
+    Ok(out)
+}
+
+pub(crate) fn parse_feature_flags_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .ok()
+        .and_then(|items| normalize_feature_flags(&items).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn merge_feature_flags<'a>(lists: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for raw in lists {
+        for feat in parse_feature_flags_json(raw) {
+            set.insert(feat);
+        }
+    }
+    set.into_iter().collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct InviteCodePolicy {
+    pub(crate) enabled: bool,
+    pub(crate) required: bool,
+    pub(crate) show_field: bool,
+}
+
+fn parse_bool_flag(raw: Option<&str>) -> Option<bool> {
+    let clean = raw?.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    match clean.as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolve the Zeroth invite-code feature flag configuration.
+///
+/// - `INVITE_CODE_REQUIRED=true`: requires a valid invite code for new accounts and enables the signup field.
+/// - `INVITE_CODES_ENABLED=true`: enables the invite code feature as an optional input after email on signup
+///   and on `/account` (without requiring a code unless `INVITE_CODE_REQUIRED=true`).
+/// - `INVITE_CODE_SHOW_FIELD=true|false`: optional explicit visibility override when `INVITE_CODE_REQUIRED` is false.
+pub(crate) fn invite_code_policy_from_values(
+    enabled_val: Option<&str>,
+    required_val: Option<&str>,
+    show_field_val: Option<&str>,
+) -> InviteCodePolicy {
+    let required = parse_bool_flag(required_val).unwrap_or(false);
+    if required {
+        return InviteCodePolicy {
+            enabled: true,
+            required: true,
+            show_field: true,
+        };
+    }
+    let show_override = parse_bool_flag(show_field_val);
+    let enabled = match parse_bool_flag(enabled_val) {
+        Some(flag) => flag,
+        None => show_override.unwrap_or(false),
+    };
+    let show_field = show_override.unwrap_or(enabled);
+    InviteCodePolicy {
+        enabled,
+        required: false,
+        show_field,
+    }
+}
+
 pub(crate) fn invite_code_status(
     revoked_at: Option<i32>,
     expires_at: Option<i32>,
@@ -331,6 +438,8 @@ pub(crate) struct InviteCodeRow {
     pub(crate) note: Option<String>,
     pub(crate) intended_location: Option<String>,
     pub(crate) allowed_countries_json: String,
+    #[serde(default)]
+    pub(crate) features_json: String,
     pub(crate) client_id: Option<String>,
     pub(crate) max_uses: Option<i32>,
     pub(crate) use_count: i32,
@@ -368,10 +477,16 @@ pub(crate) struct InviteRedemptionRow {
     pub(crate) as_org: Option<String>,
     pub(crate) ip_hash: Option<String>,
     pub(crate) user_agent: Option<String>,
+    #[serde(default)]
+    pub(crate) unlocked_features_json: String,
     pub(crate) redeemed_at: i32,
 }
 
 impl InviteRedemptionRow {
+    pub(crate) fn unlocked_features(&self) -> Vec<String> {
+        parse_feature_flags_json(&self.unlocked_features_json)
+    }
+
     pub(crate) fn location_summary(&self) -> String {
         RequestLocation {
             country: self.country.clone(),
@@ -396,6 +511,10 @@ impl InviteRedemptionRow {
 impl InviteCodeRow {
     pub(crate) fn allowed_countries(&self) -> Vec<String> {
         parse_allowed_countries_json(&self.allowed_countries_json)
+    }
+
+    pub(crate) fn features(&self) -> Vec<String> {
+        parse_feature_flags_json(&self.features_json)
     }
 
     pub(crate) fn status(&self, now: i32) -> &'static str {
@@ -475,6 +594,7 @@ pub(crate) struct InviteCodeResponse {
     pub(crate) note: Option<String>,
     pub(crate) intended_location: Option<String>,
     pub(crate) allowed_countries: Vec<String>,
+    pub(crate) features: Vec<String>,
     pub(crate) client_id: Option<String>,
     pub(crate) max_uses: Option<i32>,
     pub(crate) use_count: i32,
@@ -516,6 +636,7 @@ pub(crate) struct InviteRedemptionResponse {
     pub(crate) asn: Option<i32>,
     pub(crate) as_org: Option<String>,
     pub(crate) user_agent: Option<String>,
+    pub(crate) unlocked_features: Vec<String>,
     pub(crate) redeemed_at: i32,
 }
 
@@ -536,6 +657,8 @@ struct CreateInviteRequest {
     intended_location: Option<String>,
     #[serde(default)]
     allowed_countries: Vec<String>,
+    #[serde(default)]
+    features: Vec<String>,
     client_id: Option<String>,
     max_uses: Option<i32>,
     expires_in_days: Option<i32>,
@@ -547,6 +670,7 @@ struct PatchInviteRequest {
     note: Option<String>,
     intended_location: Option<String>,
     allowed_countries: Option<Vec<String>>,
+    features: Option<Vec<String>>,
     max_uses: Option<i32>,
     revoked: Option<bool>,
 }
@@ -572,6 +696,7 @@ fn invite_response(row: &InviteCodeRow, locations: Vec<String>, now: i32) -> Inv
         note: row.note.clone(),
         intended_location: row.intended_location.clone(),
         allowed_countries: row.allowed_countries(),
+        features: row.features(),
         client_id: row.client_id.clone(),
         max_uses: row.max_uses,
         use_count: row.use_count,
@@ -593,6 +718,7 @@ fn invite_response(row: &InviteCodeRow, locations: Vec<String>, now: i32) -> Inv
 
 fn redemption_response(row: InviteRedemptionRow) -> InviteRedemptionResponse {
     let location = row.location_summary();
+    let unlocked_features = row.unlocked_features();
     InviteRedemptionResponse {
         id: row.id,
         invite_code_id: row.invite_code_id,
@@ -614,6 +740,7 @@ fn redemption_response(row: InviteRedemptionRow) -> InviteRedemptionResponse {
         asn: row.asn,
         as_org: row.as_org,
         user_agent: row.user_agent,
+        unlocked_features,
         redeemed_at: row.redeemed_at,
     }
 }
@@ -691,60 +818,59 @@ pub(crate) fn extract_request_location(request: &Request) -> RequestLocation {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn invite_code_required(env: &Env) -> bool {
-    binding_value_from_env(env, "INVITE_CODE_REQUIRED")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+pub(crate) fn invite_code_policy(env: &Env) -> InviteCodePolicy {
+    let enabled = binding_value_from_env(env, "INVITE_CODES_ENABLED");
+    let required = binding_value_from_env(env, "INVITE_CODE_REQUIRED");
+    let show = binding_value_from_env(env, "INVITE_CODE_SHOW_FIELD");
+    invite_code_policy_from_values(enabled.as_deref(), required.as_deref(), show.as_deref())
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn active_invite_code_count(
-    db: &worker::d1::D1Database,
-    now: i32,
-) -> worker::Result<i32> {
-    #[derive(Deserialize)]
-    struct CountRow {
-        count: i32,
-    }
-    let args = [worker::d1::D1Type::Integer(now)];
-    let row = db
-        .prepare(
-            "SELECT COUNT(*) AS count
-             FROM zeroth_invite_codes
-             WHERE revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?)
-               AND (max_uses IS NULL OR use_count < max_uses)",
-        )
-        .bind_refs(&args)?
-        .first::<CountRow>(None)
-        .await;
-    match row {
-        Ok(Some(r)) => Ok(r.count),
-        Ok(None) => Ok(0),
-        // Graceful fallback before migration 0022 is applied
-        Err(_) => Ok(0),
-    }
+pub(crate) fn invite_codes_enabled(env: &Env) -> bool {
+    invite_code_policy(env).enabled
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn invite_code_required(env: &Env) -> bool {
+    invite_code_policy(env).required
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn should_show_invite_code_field(
     env: &Env,
-    db: &worker::d1::D1Database,
-    now: i32,
+    _db: &worker::d1::D1Database,
+    _now: i32,
 ) -> worker::Result<bool> {
-    if invite_code_required(env) {
-        return Ok(true);
+    Ok(invite_code_policy(env).show_field)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn list_user_unlocked_features(
+    db: &worker::d1::D1Database,
+    user_id: &str,
+) -> worker::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct FeatureRow {
+        #[serde(default)]
+        unlocked_features_json: String,
     }
-    if let Some(raw) = binding_value_from_env(env, "INVITE_CODE_SHOW_FIELD") {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower == "true" {
-            return Ok(true);
-        }
-        if lower == "false" {
-            return Ok(false);
-        }
-    }
-    Ok(active_invite_code_count(db, now).await? > 0)
+    let args = [worker::d1::D1Type::Text(user_id)];
+    let result = db
+        .prepare(
+            "SELECT unlocked_features_json
+             FROM zeroth_invite_code_redemptions
+             WHERE user_id = ?",
+        )
+        .bind_refs(&args)?
+        .all()
+        .await;
+    let Ok(res) = result else {
+        return Ok(Vec::new());
+    };
+    let rows = res.results::<FeatureRow>().unwrap_or_default();
+    Ok(merge_feature_flags(
+        rows.iter().map(|r| r.unlocked_features_json.as_str()),
+    ))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -755,7 +881,7 @@ pub(crate) async fn get_invite_code_by_hash(
     let args = [worker::d1::D1Type::Text(code_hash)];
     db.prepare(
         "SELECT id, code_hash, code_display, note, intended_location, allowed_countries_json,
-                client_id, max_uses, use_count, expires_at, revoked_at, created_by,
+                features_json, client_id, max_uses, use_count, expires_at, revoked_at, created_by,
                 created_at, updated_at, last_used_at, last_country, last_region, last_city,
                 last_timezone
          FROM zeroth_invite_codes
@@ -775,7 +901,7 @@ pub(crate) async fn get_invite_code_by_id(
     let args = [worker::d1::D1Type::Text(id)];
     db.prepare(
         "SELECT id, code_hash, code_display, note, intended_location, allowed_countries_json,
-                client_id, max_uses, use_count, expires_at, revoked_at, created_by,
+                features_json, client_id, max_uses, use_count, expires_at, revoked_at, created_by,
                 created_at, updated_at, last_used_at, last_country, last_region, last_city,
                 last_timezone
          FROM zeroth_invite_codes
@@ -935,6 +1061,9 @@ pub(crate) async fn redeem_invite_code_by_id(
     }
 
     let redemption_id = format!("invr_{}", random_token()?);
+    let unlocked_features = invite.features();
+    let unlocked_features_json =
+        serde_json::to_string(&unlocked_features).unwrap_or_else(|_| "[]".to_owned());
     let insert_args = [
         worker::d1::D1Type::Text(&redemption_id),
         worker::d1::D1Type::Text(&invite.id),
@@ -956,14 +1085,16 @@ pub(crate) async fn redeem_invite_code_by_id(
         d1_optional_text(location.as_org.as_deref()),
         d1_optional_text(location.ip_hash.as_deref()),
         d1_optional_text(location.user_agent.as_deref()),
+        worker::d1::D1Type::Text(&unlocked_features_json),
         worker::d1::D1Type::Integer(now),
     ];
     db.prepare(
         "INSERT OR IGNORE INTO zeroth_invite_code_redemptions (
              id, invite_code_id, user_id, email, client_id, auth_method,
              country, region, region_code, city, continent, timezone, postal_code,
-             latitude, longitude, colo, asn, as_org, ip_hash, user_agent, redeemed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             latitude, longitude, colo, asn, as_org, ip_hash, user_agent,
+             unlocked_features_json, redeemed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind_refs(&insert_args)?
     .run()
@@ -982,6 +1113,7 @@ pub(crate) async fn redeem_invite_code_by_id(
             "codeDisplay": invite.code_display,
             "note": invite.note,
             "intendedLocation": invite.intended_location,
+            "features": unlocked_features,
             "authMethod": auth_method,
             "location": location.to_audit_json(),
         }),
@@ -1004,7 +1136,7 @@ async fn list_all_invites(db: &worker::d1::D1Database) -> worker::Result<Vec<Inv
     let result = db
         .prepare(
             "SELECT id, code_hash, code_display, note, intended_location, allowed_countries_json,
-                    client_id, max_uses, use_count, expires_at, revoked_at, created_by,
+                    features_json, client_id, max_uses, use_count, expires_at, revoked_at, created_by,
                     created_at, updated_at, last_used_at, last_country, last_region, last_city,
                     last_timezone
              FROM zeroth_invite_codes
@@ -1033,7 +1165,8 @@ async fn list_recent_redemptions(
         db.prepare(
             "SELECT id, invite_code_id, user_id, email, client_id, auth_method,
                     country, region, region_code, city, continent, timezone, postal_code,
-                    latitude, longitude, colo, asn, as_org, ip_hash, user_agent, redeemed_at
+                    latitude, longitude, colo, asn, as_org, ip_hash, user_agent,
+                    unlocked_features_json, redeemed_at
              FROM zeroth_invite_code_redemptions
              WHERE invite_code_id = ?
              ORDER BY redeemed_at DESC
@@ -1047,7 +1180,8 @@ async fn list_recent_redemptions(
         db.prepare(
             "SELECT id, invite_code_id, user_id, email, client_id, auth_method,
                     country, region, region_code, city, continent, timezone, postal_code,
-                    latitude, longitude, colo, asn, as_org, ip_hash, user_agent, redeemed_at
+                    latitude, longitude, colo, asn, as_org, ip_hash, user_agent,
+                    unlocked_features_json, redeemed_at
              FROM zeroth_invite_code_redemptions
              ORDER BY redeemed_at DESC
              LIMIT ?",
@@ -1103,6 +1237,7 @@ pub(crate) async fn list_ui(
         .map(|row| {
             let status = row.status(now).to_owned();
             let allowed_countries = row.allowed_countries();
+            let features = row.features();
             let last_location = row.last_location_summary();
             let locations = loc_map.get(&row.id).cloned().unwrap_or_default();
             zeroth_ui::InviteCodeAdminUi {
@@ -1112,6 +1247,7 @@ pub(crate) async fn list_ui(
                 note: row.note,
                 intended_location: row.intended_location,
                 allowed_countries,
+                features,
                 client_id: row.client_id,
                 max_uses: row.max_uses,
                 use_count: row.use_count,
@@ -1270,10 +1406,12 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
                 }
                 invites.push(invite_response(&row, locs, now));
             }
+            let policy = invite_code_policy(&env);
             json(&serde_json::json!({
                 "invites": invites,
                 "locationSummary": location_summary,
-                "required": invite_code_required(&env),
+                "enabled": policy.enabled,
+                "required": policy.required,
                 "totalRedemptions": redemptions.len(),
             }))
         }
@@ -1313,6 +1451,14 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
                     ));
                 }
             };
+            let features = match normalize_feature_flags(&body.features) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return client_management_error_json(&ClientManagementError::invalid_request(
+                        msg,
+                    ));
+                }
+            };
             let max_uses = match body.max_uses {
                 Some(n) if n < 0 => {
                     return client_management_error_json(&ClientManagementError::invalid_request(
@@ -1344,6 +1490,8 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
             let intended_location = clean_opt_str(body.intended_location, 120);
             let allowed_json =
                 serde_json::to_string(&allowed_countries).unwrap_or_else(|_| "[]".to_owned());
+            let features_json =
+                serde_json::to_string(&features).unwrap_or_else(|_| "[]".to_owned());
             let id = format!("inv_{}", random_token()?);
             let created_by = admin_authorization_granted_by(&admin_authorization);
 
@@ -1354,6 +1502,7 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
                 d1_optional_text(note.as_deref()),
                 d1_optional_text(intended_location.as_deref()),
                 worker::d1::D1Type::Text(&allowed_json),
+                worker::d1::D1Type::Text(&features_json),
                 d1_optional_text(client_id.as_deref()),
                 d1_optional_integer(max_uses),
                 d1_optional_integer(expires_at),
@@ -1364,8 +1513,9 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
             db.prepare(
                 "INSERT INTO zeroth_invite_codes (
                      id, code_hash, code_display, note, intended_location, allowed_countries_json,
-                     client_id, max_uses, use_count, expires_at, created_by, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                     features_json, client_id, max_uses, use_count, expires_at, created_by,
+                     created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
             )
             .bind_refs(&args)?
             .run()
@@ -1387,6 +1537,7 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
                     "note": note,
                     "intendedLocation": intended_location,
                     "allowedCountries": allowed_countries,
+                    "features": features,
                     "maxUses": max_uses,
                     "expiresAt": expires_at,
                 }),
@@ -1436,6 +1587,17 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
                 },
                 None => existing.allowed_countries_json.clone(),
             };
+            let next_features_json = match body.features {
+                Some(raw) => match normalize_feature_flags(&raw) {
+                    Ok(v) => serde_json::to_string(&v).unwrap_or_else(|_| "[]".to_owned()),
+                    Err(msg) => {
+                        return client_management_error_json(
+                            &ClientManagementError::invalid_request(msg),
+                        );
+                    }
+                },
+                None => existing.features_json.clone(),
+            };
             let next_max_uses = match body.max_uses {
                 Some(n) if n < 0 => {
                     return client_management_error_json(&ClientManagementError::invalid_request(
@@ -1455,6 +1617,7 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
                 d1_optional_text(next_note.as_deref()),
                 d1_optional_text(next_intended.as_deref()),
                 worker::d1::D1Type::Text(&next_allowed_json),
+                worker::d1::D1Type::Text(&next_features_json),
                 d1_optional_integer(next_max_uses),
                 d1_optional_integer(next_revoked_at),
                 worker::d1::D1Type::Integer(now),
@@ -1463,7 +1626,7 @@ pub(crate) async fn manage(mut request: Request, env: Env) -> worker::Result<Res
             db.prepare(
                 "UPDATE zeroth_invite_codes
                  SET note = ?, intended_location = ?, allowed_countries_json = ?,
-                     max_uses = ?, revoked_at = ?, updated_at = ?
+                     features_json = ?, max_uses = ?, revoked_at = ?, updated_at = ?
                  WHERE id = ?",
             )
             .bind_refs(&args)?
@@ -1611,6 +1774,7 @@ pub(crate) async fn validate_endpoint(mut request: Request, env: Env) -> worker:
                 "valid": true,
                 "code": row.code_display,
                 "remainingUses": row.remaining_uses(),
+                "features": row.features(),
                 "location": location.to_public_json(),
             }))?;
             with_cors_actual_headers(response, origin.as_deref())
@@ -1758,10 +1922,14 @@ pub(crate) async fn redeem_endpoint(mut request: Request, env: Env) -> worker::R
     .await?
     {
         Ok(res) => {
+            let unlocked_features = res.invite.features();
+            let all_features = list_user_unlocked_features(&db, &current.user.id).await?;
             let response = json(&serde_json::json!({
                 "ok": true,
                 "code": res.invite.code_display,
                 "alreadyRedeemed": res.already_redeemed,
+                "unlockedFeatures": unlocked_features,
+                "features": all_features,
                 "location": res.location.to_public_json(),
             }))?;
             with_cors_actual_headers(response, origin.as_deref())
@@ -1853,6 +2021,7 @@ mod tests {
             note: Some("UK launch".to_owned()),
             intended_location: Some("London, GB".to_owned()),
             allowed_countries_json: r#"["GB"]"#.to_owned(),
+            features_json: r#"["early_access"]"#.to_owned(),
             client_id: Some("wavey-baby".to_owned()),
             max_uses: Some(2),
             use_count: 1,
@@ -1914,5 +2083,47 @@ mod tests {
                 .reason,
             "revoked"
         );
+    }
+
+    #[test]
+    fn feature_flag_policy_and_feature_unlocks_work_cleanly() {
+        // Default: feature flag off
+        assert_eq!(
+            invite_code_policy_from_values(None, None, None),
+            InviteCodePolicy {
+                enabled: false,
+                required: false,
+                show_field: false,
+            }
+        );
+        // Enabled as optional during signup (Wavey config)
+        assert_eq!(
+            invite_code_policy_from_values(Some("true"), Some("false"), None),
+            InviteCodePolicy {
+                enabled: true,
+                required: false,
+                show_field: true,
+            }
+        );
+        // Required implies enabled + visible
+        assert_eq!(
+            invite_code_policy_from_values(Some("false"), Some("true"), Some("false")),
+            InviteCodePolicy {
+                enabled: true,
+                required: true,
+                show_field: true,
+            }
+        );
+        // Feature keys normalize, deduplicate, sort, and reject unsafe characters
+        let feats = normalize_feature_flags(&[
+            "Pro_Mastering, early-access".to_owned(),
+            "early-access studio:v2".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(feats, vec!["early-access", "pro_mastering", "studio:v2"]);
+        assert!(normalize_feature_flags(&["bad feature/url".to_owned()]).is_err());
+
+        let merged = merge_feature_flags([r#"["pro_mastering","beta"]"#, r#"["beta","stems"]"#]);
+        assert_eq!(merged, vec!["beta", "pro_mastering", "stems"]);
     }
 }

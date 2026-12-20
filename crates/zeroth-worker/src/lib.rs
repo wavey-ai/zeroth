@@ -3417,6 +3417,8 @@ struct UserInfoResponse {
     picture: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5961,7 +5963,9 @@ async fn userinfo(request: Request, env: Env) -> worker::Result<Response> {
         return oauth_error_json("invalid_request", error, 403);
     }
 
-    let response = json(&userinfo_response_with_claims(&user, claims.scope.as_deref()))?;
+    let mut payload = userinfo_response_with_claims(&user, claims.scope.as_deref());
+    payload.features = invite_codes::list_user_unlocked_features(&db, &user.id).await?;
+    let response = json(&payload)?;
     with_cors_actual_headers(response, origin.as_deref())
 }
 
@@ -6198,11 +6202,16 @@ async fn session(request: Request, env: Env) -> worker::Result<Response> {
         }
     }
 
-    let response = json(&session_response(
+    let mut payload = session_response(
         current
             .as_ref()
             .map(|current| (&current.session, &current.user)),
-    ))?;
+    );
+    if let (Some(current), Some(user_info)) = (current.as_ref(), payload.user.as_mut()) {
+        user_info.features =
+            invite_codes::list_user_unlocked_features(&db, &current.user.id).await?;
+    }
+    let response = json(&payload)?;
     with_cors_actual_headers(response, origin.as_deref())
 }
 
@@ -6323,10 +6332,10 @@ async fn profile(mut request: Request, env: Env) -> worker::Result<Response> {
 
     match request.method() {
         Method::Get => {
-            let response = json(&userinfo_response(
-                &current.user,
-                Some(current.profile_scope()),
-            ))?;
+            let mut payload = userinfo_response(&current.user, Some(current.profile_scope()));
+            payload.features =
+                invite_codes::list_user_unlocked_features(&db, &current.user.id).await?;
+            let response = json(&payload)?;
             with_cors_actual_headers(response, origin.as_deref())
         }
         Method::Patch => {
@@ -6383,10 +6392,10 @@ async fn profile(mut request: Request, env: Env) -> worker::Result<Response> {
             )
             .await?;
             let updated_user = user_with_profile_patch(&current.user, &patch);
-            let response = json(&userinfo_response(
-                &updated_user,
-                Some(current.profile_scope()),
-            ))?;
+            let mut payload = userinfo_response(&updated_user, Some(current.profile_scope()));
+            payload.features =
+                invite_codes::list_user_unlocked_features(&db, &current.user.id).await?;
+            let response = json(&payload)?;
             with_cors_actual_headers(response, origin.as_deref())
         }
         _ => json_status(&serde_json::json!({ "error": "method_not_allowed" }), 405),
@@ -11030,7 +11039,9 @@ async fn validate(request: Request, env: Env) -> worker::Result<Response> {
             return oauth_error_json("invalid_request", error, 403);
         }
 
-        let response = json(&validate_access_token_response(&claims, &user))?;
+        let mut payload = validate_access_token_response(&claims, &user);
+        payload.user.features = invite_codes::list_user_unlocked_features(&db, &user.id).await?;
+        let response = json(&payload)?;
         return with_cors_actual_headers(response, origin.as_deref());
     }
 
@@ -11051,7 +11062,10 @@ async fn validate(request: Request, env: Env) -> worker::Result<Response> {
         return oauth_error_json("invalid_request", error, 403);
     }
 
-    let response = json(&validate_session_response(&current.session, &current.user))?;
+    let mut payload = validate_session_response(&current.session, &current.user);
+    payload.user.features =
+        invite_codes::list_user_unlocked_features(&db, &current.user.id).await?;
+    let response = json(&payload)?;
     with_cors_actual_headers(response, origin.as_deref())
 }
 
@@ -11860,6 +11874,8 @@ async fn hosted_account(request: Request, env: Env) -> worker::Result<Response> 
         } else {
             false
         };
+        state.unlocked_features =
+            invite_codes::list_user_unlocked_features(&db, &current.user.id).await?;
     }
     state.providers =
         provider_ui_rows_for_client(&db, &env, &identities, client.is_some(), client.as_ref())
@@ -11917,7 +11933,9 @@ async fn hosted_clients_admin(request: Request, env: Env) -> worker::Result<Resp
                 local_auth_admin_ui_rows(&env, magic_link_delivery_status(&db).await?);
             state.tenants = tenants::list_ui(&db, &env).await?;
             state.service_clients = service_clients::list_ui(&db).await?;
-            state.invite_code_required = invite_codes::invite_code_required(&env);
+            let invite_policy = invite_codes::invite_code_policy(&env);
+            state.invite_codes_enabled = invite_policy.enabled;
+            state.invite_code_required = invite_policy.required;
             let (invites, invite_location_stats) = invite_codes::list_ui(&db, now).await?;
             state.invites = invites;
             state.invite_location_stats = invite_location_stats;
@@ -21464,6 +21482,7 @@ fn userinfo_response(user: &UserRow, scope: Option<&str>) -> UserInfoResponse {
         name: has_profile.then(|| user.display_name.clone()).flatten(),
         picture: has_profile.then(|| user.picture_url.clone()).flatten(),
         roles: Vec::new(),
+        features: Vec::new(),
     }
 }
 
@@ -21488,6 +21507,7 @@ fn userinfo_response_with_claims(
         name: has_profile.then(|| user.display_name.clone()).flatten(),
         picture: has_profile.then(|| user.picture_url.clone()).flatten(),
         roles,
+        features: Vec::new(),
     }
 }
 

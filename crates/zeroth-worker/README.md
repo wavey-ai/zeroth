@@ -418,14 +418,18 @@ Every validation and redemption records edge geolocation (`country`, `region`,
 `city`, `timezone`, city-level coordinates, edge PoP, and network org) in
 `zeroth_invite_code_redemptions` and audit events (`invite_code.create`,
 `invite_code.redeem`, `invite_code.revoke`, `invite_code.rejected`). Codes can
-carry an optional `intendedLocation` label and optional `allowedCountries`
-(2-letter ISO codes) enforcement.
+carry an optional `intendedLocation` label, optional `allowedCountries`
+(2-letter ISO codes) enforcement, and optional `features` keys that unlock extra
+features on redeeming accounts (exposed as `features` on `/session`, `/validate`,
+`/userinfo`, `/profile`, and `/invites/redeem`).
 
+- `INVITE_CODES_ENABLED=true`: feature flag enabling the optional invite code
+  field right after Email on hosted `/login` (and on `/account`) without
+  requiring a code for signup.
 - `INVITE_CODE_REQUIRED=true`: require a valid invite code to create new
   accounts (existing users can continue signing in without a code).
-- `INVITE_CODE_SHOW_FIELD=true|false`: explicitly show or hide the invite code
-  input on hosted `/login` and `/account` pages (by default it shows automatically
-  when `INVITE_CODE_REQUIRED=true` or at least one active invite code exists).
+- `INVITE_CODE_SHOW_FIELD=true|false`: optional explicit override for showing or
+  hiding the invite code input when `INVITE_CODE_REQUIRED` is false.
 
 Passkey bootstrap also creates a fresh account; it does not attach an admin's
 new passkey or membership to an account selected by email. Adding a passkey to
